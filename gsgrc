@@ -1,0 +1,3412 @@
+#include "Overlay.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include <Geode/binding/FMODAudioEngine.hpp>
+#include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/LevelSettingsObject.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+#include <Geode/binding/PlayerObject.hpp>
+
+#include "Scan.hpp"
+
+using namespace geode::prelude;
+
+namespace fi {
+
+namespace {
+constexpr char const* kOverlayID = "frame-inspector-overlay"_spr;
+constexpr char const* kMarkersID = "frame-inspector-markers"_spr;
+constexpr char const* kLiveID = "frame-inspector-live"_spr;
+constexpr float kMatchRange = 75.f;  // how far (in level units, 30 = one block) your click may be from the bot's
+constexpr double kMatchTime = 0.15;  // ...or how far apart in time (seconds)
+bool s_hidden = false;
+
+ccColor4F c4(ccColor3B c, float a) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
+
+bool saved(char const* key, bool def) { return Mod::get()->getSavedValue<bool>(key, def); }
+
+CCLabelBMFont* label(std::string const& text, char const* font, float scale, ccColor3B color, CCPoint anchor) {
+    auto l = CCLabelBMFont::create(text.c_str(), font);
+    l->setScale(scale);
+    l->setColor(color);
+    l->setAnchorPoint(anchor);
+    return l;
+}
+
+std::string timeText(double seconds) {
+    int m = static_cast<int>(seconds / 60);
+    double s = seconds - m * 60;
+    return m > 0 ? fmt::format("{}:{:05.2f}", m, s) : fmt::format("{:.2f}s", s);
+}
+
+// releases only matter for things like wave / ship / swing; on a cube they have a huge window, so hide those
+bool counts(EventResult const& e) {
+    if (e.down) return true;
+    if (!Mod::get()->getSettingValue<bool>("show-releases")) return false;
+    return e.status == EventStatus::Ok && !e.capped;
+}
+} // namespace
+
+bool FIOverlay::hiddenByKey() { return s_hidden; }
+
+void FIOverlay::toggleHidden() {
+    s_hidden = !s_hidden;
+    if (auto pl = PlayLayer::get())
+        if (auto ov = find(pl)) ov->applyVisibility();
+}
+
+FIOverlay* FIOverlay::find(PlayLayer* pl) {
+    if (!pl) return nullptr;
+    return static_cast<FIOverlay*>(pl->getChildByID(kOverlayID));
+}
+
+FIOverlay* FIOverlay::ensure(PlayLayer* pl) {
+    if (!pl) return nullptr;
+    if (auto ov = find(pl)) return ov;
+    auto ov = new FIOverlay();
+    if (!ov->init(pl)) {
+        delete ov;
+        return nullptr;
+    }
+    ov->autorelease();
+    ov->setID(kOverlayID);
+    pl->addChild(ov, 10000);
+    return ov;
+}
+
+bool FIOverlay::init(PlayLayer* pl) {
+    if (!CCNode::init()) return false;
+    m_pl = pl;
+    this->setContentSize(CCDirector::get()->getWinSize());
+    this->rebuild();
+    return true;
+}
+
+CCNode* FIOverlay::playerParent() {
+    // circles live in the object layer, so they scroll with the level
+    if (m_pl->m_objectLayer) return m_pl->m_objectLayer;
+    return m_pl->m_player1 ? m_pl->m_player1->getParent() : nullptr;
+}
+
+void FIOverlay::applyVisibility() {
+    bool on = !s_hidden;
+    bool markers = on && saved("show-markers", true);
+    if (m_markers) m_markers->setVisible(markers);
+    if (m_live) m_live->setVisible(markers);
+    if (m_counter) m_counter->setVisible(on && saved("show-counter", true));
+    if (m_hardest) m_hardest->setVisible(on && saved("show-hardest", true));
+}
+
+void FIOverlay::rebuild() {
+    if (m_markers) { m_markers->removeFromParent(); m_markers = nullptr; }
+    if (m_live) { m_live->removeFromParent(); m_live = nullptr; }
+    if (m_counter) { m_counter->removeFromParent(); m_counter = nullptr; }
+    if (m_hardest) { m_hardest->removeFromParent(); m_hardest = nullptr; }
+    if (m_debug) { m_debug->removeFromParent(); m_debug = nullptr; }
+    m_countLabels.clear();
+    m_events.clear();
+    m_labels.clear();
+    m_visLo = m_visHi = 0;
+
+    auto& sc = ScanController::get();
+    if (!sc.results || sc.resultsLevelKey != ScanController::levelKey(m_pl)) return;
+    auto const& r = *sc.results;
+
+    double displayMax = r.maxFrames();
+    double counterMax = Mod::get()->getSettingValue<double>("counter-max");
+    if (counterMax >= 1 && counterMax < displayMax) displayMax = counterMax;
+    m_buckets = makeBuckets(displayMax, parseBucketStarts(Mod::get()->getSettingValue<std::string>("counter-rows")));
+    auto cm = Mod::get()->getSettingValue<std::string>("count-mode");
+    m_countMode = cm == "Whole level" ? CountMode::Whole : cm == "Passed this attempt" ? CountMode::Passed : CountMode::AsYouClick;
+    m_markerMode = Mod::get()->getSettingValue<std::string>("marker-mode") == "Always (show ahead)" ? MarkerMode::Always : MarkerMode::OnClick;
+    m_scale = static_cast<float>(Mod::get()->getSettingValue<double>("marker-scale"));
+    if (!(m_scale > 0)) m_scale = 1.f;
+    bool decimals = Mod::get()->getSettingValue<bool>("marker-decimals");
+
+    m_totals.assign(m_buckets.size() + 1, 0);
+    m_oneFrames = m_subFrames = 0;
+    for (auto const& e : r.events) {
+        if (!counts(e)) continue;
+        Ev ev;
+        ev.x = e.x;
+        ev.y = e.y;
+        ev.down = e.down;
+        ev.button = e.button;
+        ev.player2 = e.player2;
+        ev.px = e.px;
+        ev.time = e.time >= 0 ? e.time : static_cast<double>(e.frame + 1) / r.tps;
+        bool ok = e.status == EventStatus::Ok;
+        double f = r.framesOf(e);
+        bool overCap = e.capped || f >= std::floor(displayMax + 1e-9);
+        ev.frames = e.capped ? 1e9 : f;
+        ev.bucket = ok ? bucketOf(m_buckets, f, overCap) : -1;
+        ev.sub = ok && !e.capped && f < 1.0;
+        ev.color = !ok ? unreliableColor() : ev.sub ? subFrameColor() : m_buckets[static_cast<size_t>(ev.bucket)].color;
+        ev.text = ok && overCap ? fmt::format("{}+", static_cast<int>(std::floor(displayMax + 1e-9))) : windowText(r, e, decimals);
+        if (e.button == 2) ev.text = "L" + ev.text;
+        if (e.button == 3) ev.text = "R" + ev.text;
+        if (ev.bucket >= 0) m_totals[static_cast<size_t>(ev.bucket)]++;
+        if (ev.sub) m_totals[m_buckets.size()]++;
+        if (ev.bucket == 0) m_oneFrames++;
+        if (ev.sub) m_subFrames++;
+        m_events.push_back(ev);
+    }
+    std::stable_sort(m_events.begin(), m_events.end(), [](Ev const& a, Ev const& b) { return a.x < b.x; });
+
+    if (auto parent = playerParent()) {
+        if (auto old = parent->getChildByID(kLiveID)) old->removeFromParent();
+        m_live = CCNode::create();
+        m_live->setID(kLiveID);
+        parent->addChild(m_live, 9999);
+    }
+    if (m_markerMode == MarkerMode::Always) buildMarkers();
+    buildCounter(r);
+    buildHardest(r);
+    m_counts.assign(m_totals.size(), 0);
+    m_passedIdx = 0;
+    if (Mod::get()->getSettingValue<bool>("debug-info")) {
+        m_debug = label("Frame Inspector: waiting for your first click", "chatFont.fnt", 0.5f, {220, 220, 220}, {0.f, 0.f});
+        m_debug->setPosition(6.f, 4.f);
+        m_debug->setID("debug"_spr);
+        this->addChild(m_debug, 60);
+    }
+    refreshCounts();
+    cullLabels();
+    applyVisibility();
+}
+
+void FIOverlay::ding(Ev const& e) {
+    if (!Mod::get()->getSettingValue<bool>("ding")) return;
+    if (e.bucket < 0 || e.frames > Mod::get()->getSettingValue<double>("ding-max-frames") + 1e-9) return;
+    auto custom = Mod::get()->getSettingValue<std::filesystem::path>("ding-file");
+    std::error_code ec;
+    std::string path;
+    if (!custom.empty() && std::filesystem::exists(custom, ec)) path = geode::utils::string::pathToString(custom);
+    else {
+        auto file = Mod::get()->getResourcesDir() / (e.down ? "ding.ogg" : "ding-release.ogg");
+        path = std::filesystem::exists(file, ec) ? geode::utils::string::pathToString(file)
+                                                 : std::string(e.down ? "ding.ogg"_spr : "ding-release.ogg"_spr);
+    }
+    if (auto fmod = FMODAudioEngine::get()) fmod->playEffect(path);
+    log::debug("Frame Inspector: ding {}", path);
+}
+
+void FIOverlay::drawCircle(CCNode* parent, CCDrawNode* draw, Ev const& e, CCPoint c, bool animate) {
+    float rad = (e.down ? 7.5f : 5.5f) * m_scale;
+    int n = e.player2 ? 4 : 20;  // ring for player 1, diamond for player 2
+    std::vector<CCPoint> verts;
+    for (int k = 0; k < n; k++) {
+        float a = static_cast<float>(k) / n * 6.2831853f;
+        verts.emplace_back(c.x + std::cos(a) * rad, c.y + std::sin(a) * rad);
+    }
+    draw->drawPolygon(verts.data(), static_cast<unsigned>(verts.size()), c4(e.color, e.down ? 0.3f : 0.15f),
+                      (e.down ? 1.7f : 1.2f) * m_scale, c4(e.color, e.down ? 0.95f : 0.75f));
+    auto lbl = label(e.text, "bigFont.fnt", (e.down ? 0.34f : 0.27f) * m_scale, e.color, {0.5f, 0.f});
+    lbl->setPosition(c.x, c.y + rad + 2.f * m_scale);
+    parent->addChild(lbl);
+    if (animate) {
+        float s = lbl->getScale();
+        lbl->setScale(s * 1.8f);
+        lbl->runAction(CCEaseBackOut::create(CCScaleTo::create(0.18f, s)));
+    } else {
+        lbl->setVisible(false);  // cullLabels shows the ones near the player
+        m_labels.emplace_back(c.x, lbl);
+    }
+}
+
+void FIOverlay::buildMarkers() {
+    auto parent = playerParent();
+    if (!parent) return;
+    if (auto old = parent->getChildByID(kMarkersID)) old->removeFromParent();
+    m_markers = CCNode::create();
+    m_markers->setID(kMarkersID);
+    auto draw = CCDrawNode::create();
+    m_markers->addChild(draw);
+    for (auto const& e : m_events) drawCircle(m_markers, draw, e, {e.x, e.y}, false);
+    std::stable_sort(m_labels.begin(), m_labels.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    parent->addChild(m_markers, 9999);
+}
+
+void FIOverlay::buildCounter(LevelResults const& r) {
+    auto win = CCDirector::get()->getWinSize();
+    m_counter = CCNode::create();
+    m_counter->setID("counter"_spr);
+    this->addChild(m_counter);
+
+    float y = win.height - 10.f;
+    float lineH = 13.f;
+    std::vector<CCLabelBMFont*> display;
+    auto row = [&](std::string const& name, ccColor3B color) {
+        auto nameLbl = label(name + ":", "bigFont.fnt", 0.42f, color, {1.f, 0.5f});
+        nameLbl->setPosition(48.f, y);
+        auto countLbl = label("0", "bigFont.fnt", 0.42f, color, {0.f, 0.5f});
+        countLbl->setPosition(55.f, y);
+        m_counter->addChild(nameLbl);
+        m_counter->addChild(countLbl);
+        display.push_back(countLbl);
+        y -= lineH;
+    };
+    for (size_t i = m_buckets.size(); i-- > 0;) row(m_buckets[i].label, m_buckets[i].color);  // top bucket first
+    row("<1", subFrameColor());
+    m_countLabels.assign(display.size(), nullptr);  // bucket order, "<1" last
+    for (size_t i = 0; i < m_buckets.size(); i++) m_countLabels[i] = display[m_buckets.size() - 1 - i];
+    m_countLabels[m_buckets.size()] = display.back();
+
+    char const* mode = m_countMode == CountMode::AsYouClick ? "your clicks" : m_countMode == CountMode::Passed ? "passed" : "whole level";
+    auto info = label(fmt::format("{:g} TPS / {:g} FPS - {}", r.tps, r.fps, mode), "chatFont.fnt", 0.5f, {200, 200, 200}, {0.f, 0.5f});
+    info->setPosition(6.f, y - 2.f);
+    m_counter->addChild(info);
+}
+
+void FIOverlay::buildHardest(LevelResults const& r) {
+    auto win = CCDirector::get()->getWinSize();
+    m_hardest = CCNode::create();
+    m_hardest->setID("hardest"_spr);
+    this->addChild(m_hardest);
+
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < r.events.size(); i++) {
+        auto const& e = r.events[i];
+        if (e.status == EventStatus::Ok && !e.capped && counts(e)) idx.push_back(i);
+    }
+    std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        auto const& ea = r.events[a];
+        auto const& eb = r.events[b];
+        return ea.windowTicks != eb.windowTicks ? ea.windowTicks < eb.windowTicks : ea.frame < eb.frame;
+    });
+
+    float x = win.width - 8.f;
+    float y = win.height - 34.f;
+    int maxRows = static_cast<int>(Mod::get()->getSettingValue<int64_t>("hardest-count"));
+    if (maxRows < 1) maxRows = 6;
+
+    if (r.version < 2) {
+        auto warn = label("Old scan: rescan this level for best results", "bigFont.fnt", 0.26f, {255, 200, 80}, {1.f, 0.5f});
+        warn->setPosition(x, y + 12.f);
+        m_hardest->addChild(warn);
+    }
+    auto title = label(fmt::format("1 frames: {}", m_oneFrames), "goldFont.fnt", 0.55f,
+                       m_oneFrames > 0 ? m_buckets[0].color : ccColor3B{255, 255, 255}, {1.f, 0.5f});
+    title->setPosition(x, y);
+    m_hardest->addChild(title);
+    y -= 14.f;
+    if (m_subFrames > 0) {
+        auto subTitle = label(fmt::format("under 1 frame: {}", m_subFrames), "bigFont.fnt", 0.32f, subFrameColor(), {1.f, 0.5f});
+        subTitle->setPosition(x, y);
+        m_hardest->addChild(subTitle);
+        y -= 12.f;
+    }
+
+    int shown = 0;
+    for (auto i : idx) {
+        auto const& e = r.events[i];
+        double f = r.framesOf(e);
+        if (m_oneFrames > 0 && f >= 2.0) break;  // when there are 1 frames, list only those
+        if (shown >= maxRows) break;
+        std::string what = e.down ? "click" : "release";
+        if (e.button == 2) what = e.down ? "left" : "left up";
+        if (e.button == 3) what = e.down ? "right" : "right up";
+        auto line = fmt::format("{:.2f}f  {}{}  @ {}", f, what, e.player2 ? " (P2)" : "", timeText(static_cast<double>(e.frame) / r.tps));
+        auto col = f < 1.0 ? subFrameColor() : m_buckets[static_cast<size_t>(bucketOf(m_buckets, f, false))].color;
+        auto l = label(line, "bigFont.fnt", 0.3f, col, {1.f, 0.5f});
+        l->setPosition(x, y);
+        m_hardest->addChild(l);
+        y -= 11.f;
+        shown++;
+    }
+    if (m_oneFrames > 0 && shown < m_oneFrames) {
+        auto more = label(fmt::format("+{} more", m_oneFrames - shown), "bigFont.fnt", 0.26f, {200, 200, 200}, {1.f, 0.5f});
+        more->setPosition(x, y);
+        m_hardest->addChild(more);
+    } else if (shown == 0) {
+        auto l = label("(no hard clicks)", "bigFont.fnt", 0.3f, {200, 200, 200}, {1.f, 0.5f});
+        l->setPosition(x, y);
+        m_hardest->addChild(l);
+    }
+}
+
+void FIOverlay::refreshCounts() {
+    for (size_t b = 0; b < m_countLabels.size() && b < m_totals.size(); b++) {
+        int v = m_countMode == CountMode::Whole ? m_totals[b] : (b < m_counts.size() ? m_counts[b] : 0);
+        m_countLabels[b]->setString(fmt::format("{}", v).c_str());
+    }
+}
+
+void FIOverlay::bump(int bucket, bool sub) {
+    auto pop = [](CCLabelBMFont* l) {
+        if (!l) return;
+        l->stopAllActions();
+        l->setScale(0.42f);
+        l->runAction(CCSequence::create(CCScaleTo::create(0.05f, 0.6f), CCScaleTo::create(0.12f, 0.42f), nullptr));
+    };
+    if (bucket >= 0 && static_cast<size_t>(bucket) < m_counts.size()) {
+        m_counts[static_cast<size_t>(bucket)]++;
+        if (static_cast<size_t>(bucket) < m_countLabels.size()) pop(m_countLabels[static_cast<size_t>(bucket)]);
+    }
+    if (sub && m_buckets.size() < m_counts.size()) {
+        m_counts[m_buckets.size()]++;
+        if (m_buckets.size() < m_countLabels.size()) pop(m_countLabels[m_buckets.size()]);
+    }
+    refreshCounts();
+}
+
+void FIOverlay::showAttemptBanner() {
+    if (!Mod::get()->getSettingValue<bool>("attempt-banner") || m_events.empty() || s_hidden) return;
+    if (auto old = this->getChildByID("attempt-banner"_spr)) old->removeFromParent();
+    auto win = CCDirector::get()->getWinSize();
+    auto node = CCNode::create();
+    node->setID("attempt-banner"_spr);
+    std::string name = m_pl->m_level ? std::string(m_pl->m_level->m_levelName) : "";
+    std::string text = name.empty() ? fmt::format("1 frames: {}", m_oneFrames)
+                                    : fmt::format("{} has {} one frame{}", name, m_oneFrames, m_oneFrames == 1 ? "" : "s");
+    auto main = label(text, "goldFont.fnt", 0.75f, m_oneFrames > 0 ? m_buckets[0].color : ccColor3B{255, 255, 255}, {0.5f, 0.5f});
+    main->setPosition(win.width / 2, win.height * 0.72f);
+    node->addChild(main);
+    if (m_subFrames > 0) {
+        auto sub = label(fmt::format("{} under 1 frame", m_subFrames), "bigFont.fnt", 0.4f, subFrameColor(), {0.5f, 0.5f});
+        sub->setPosition(win.width / 2, win.height * 0.72f - 20.f);
+        node->addChild(sub);
+    }
+    this->addChild(node, 50);
+    for (auto child : CCArrayExt<CCNode*>(node->getChildren()))
+        child->runAction(CCSequence::create(CCDelayTime::create(1.6f), CCFadeOut::create(0.5f), nullptr));
+    node->runAction(CCSequence::create(CCDelayTime::create(2.2f), CCRemoveSelf::create(), nullptr));
+}
+
+void FIOverlay::onReset() {
+    m_passedIdx = 0;
+    m_counts.assign(m_totals.size(), 0);
+    for (auto& e : m_events) e.used = false;
+    if (m_live) m_live->removeAllChildren();
+    refreshCounts();
+    cullLabels();
+    showAttemptBanner();
+}
+
+void FIOverlay::onPlayerInput(PlayerObject* player, bool down, int button, bool player2) {
+    if (m_events.empty() || !player || m_pl->m_isPaused) return;
+    CCPoint drawn = objectLayerPos(m_pl, player);
+    float physX = player->m_position.x;
+    double now = m_pl->m_gameState.m_levelTime;
+    bool twoPlayer = m_pl->m_levelSettings && m_pl->m_levelSettings->m_twoPlayerMode;
+
+    // Find the bot's input of the same kind (click/release, same button) you haven't hit yet that is closest
+    // to you, by where you are OR by when it is (whichever is closer, so it works even if one of them is off).
+    Ev* best = nullptr;
+    double bestScore = 1e18, nearDx = 1e18, nearDt = 1e18;
+    for (auto& e : m_events) {
+        if (e.used || e.down != down || e.button != static_cast<uint8_t>(button)) continue;
+        if (twoPlayer && e.player2 != player2) continue;
+        double dx = std::min(std::abs(e.x - drawn.x), std::abs(e.px - physX));
+        double dt = std::abs(e.time - now);
+        double score = std::min(dx / kMatchRange, dt / kMatchTime);
+        if (score < bestScore) { bestScore = score; best = &e; nearDx = dx; nearDt = dt; }
+    }
+    char const* what = down ? "click" : "release";
+    if (!best || bestScore > 1.0) {
+        if (m_debug)
+            m_debug->setString(best ? fmt::format("FI: {} at {:.0f} / {:.2f}s - no match (closest is {:.0f} units, {:.2f}s away)", what, drawn.x, now, nearDx, nearDt).c_str()
+                                    : fmt::format("FI: {} - nothing of this kind left to match", what).c_str());
+        return;
+    }
+    best->used = true;
+    if (m_debug)
+        m_debug->setString(fmt::format("FI: {} at {:.0f} / {:.2f}s - hit a {} ({:.0f} units, {:.2f}s off)", what, drawn.x, now, best->text, nearDx, nearDt).c_str());
+
+    // the counter goes up the moment you do it
+    if (m_countMode == CountMode::AsYouClick) bump(best->bucket, best->sub);
+    if (m_markerMode == MarkerMode::OnClick && m_live && !s_hidden) {
+        auto draw = CCDrawNode::create();
+        m_live->addChild(draw);
+        drawCircle(m_live, draw, *best, drawn, true);
+    }
+    ding(*best);
+}
+
+void FIOverlay::cullLabels() {
+    if (m_labels.empty() || !m_pl->m_player1) return;
+    float px = objectLayerPos(m_pl, m_pl->m_player1).x;
+    float w = CCDirector::get()->getWinSize().width;
+    auto key = [](std::pair<float, CCNode*> const& a, float v) { return a.first < v; };
+    size_t lo = static_cast<size_t>(std::lower_bound(m_labels.begin(), m_labels.end(), px - 2.5f * w, key) - m_labels.begin());
+    size_t hi = static_cast<size_t>(std::lower_bound(m_labels.begin(), m_labels.end(), px + 4.f * w, key) - m_labels.begin());
+    if (lo == m_visLo && hi == m_visHi) return;
+    for (size_t i = m_visLo; i < m_visHi; i++)
+        if (i < lo || i >= hi) m_labels[i].second->setVisible(false);
+    for (size_t i = lo; i < hi; i++)
+        if (i < m_visLo || i >= m_visHi) m_labels[i].second->setVisible(true);
+    m_visLo = lo;
+    m_visHi = hi;
+}
+
+void FIOverlay::onPlayerProgress() {
+    cullLabels();
+    if (m_countMode != CountMode::Passed || m_events.empty() || !m_pl->m_player1) return;
+    float px = objectLayerPos(m_pl, m_pl->m_player1).x;
+    size_t before = m_passedIdx;
+    while (m_passedIdx < m_events.size() && m_events[m_passedIdx].x <= px) {
+        auto const& e = m_events[m_passedIdx];
+        if (e.bucket >= 0) m_counts[static_cast<size_t>(e.bucket)]++;
+        if (e.sub) m_counts[m_buckets.size()]++;
+        m_passedIdx++;
+    }
+    if (m_passedIdx != before) refreshCounts();
+}
+
+void FIOverlay::updateScanStatus() {
+    auto& sc = ScanController::get();
+    bool scanning = sc.scanning() && sc.layer() == m_pl;
+    if (!scanning) {
+        if (m_scanBox) {
+            m_scanBox->removeFromParent();
+            m_scanBox = nullptr;
+            m_scanLabel = nullptr;
+            m_scanBar = nullptr;
+        }
+        return;
+    }
+    auto win = CCDirector::get()->getWinSize();
+    if (!m_scanBox) {
+        m_scanBox = CCNode::create();
+        auto dim = CCLayerColor::create({0, 0, 0, 150}, win.width, win.height);
+        m_scanBox->addChild(dim);
+        auto title = label("Frame Inspector is scanning...", "goldFont.fnt", 0.7f, {255, 255, 255}, {0.5f, 0.5f});
+        title->setPosition(win.width / 2, win.height / 2 + 30.f);
+        m_scanBox->addChild(title);
+        m_scanLabel = label("", "bigFont.fnt", 0.38f, {255, 255, 255}, {0.5f, 0.5f});
+        m_scanLabel->setPosition(win.width / 2, win.height / 2);
+        m_scanBox->addChild(m_scanLabel);
+        auto barBg = CCLayerColor::create({255, 255, 255, 40}, 240.f, 8.f);
+        barBg->setPosition(win.width / 2 - 120.f, win.height / 2 - 24.f);
+        m_scanBox->addChild(barBg);
+        m_scanBar = CCLayerColor::create({120, 220, 255, 255}, 1.f, 8.f);
+        m_scanBar->setPosition(win.width / 2 - 120.f, win.height / 2 - 24.f);
+        m_scanBox->addChild(m_scanBar);
+        auto hint = label("Pause > Frame Inspector > Stop to cancel", "chatFont.fnt", 0.6f, {200, 200, 200}, {0.5f, 0.5f});
+        hint->setPosition(win.width / 2, win.height / 2 - 44.f);
+        m_scanBox->addChild(hint);
+        this->addChild(m_scanBox, 100);
+    }
+    double frac = std::clamp(sc.fraction(), 0.0, 1.0);
+    m_scanLabel->setString(fmt::format("{}   {:.0f}%", sc.statusText(), frac * 100).c_str());
+    m_scanBar->setContentSize({std::max(1.f, 240.f * static_cast<float>(frac)), 8.f});
+}
+
+} // namespace fi
+
+#pragma once
+// What you see in the level:
+//  - circles with the frame window that pop up where YOU click/release (or all of them shown ahead, if you pick that)
+//  - the counter in the top left (goes up as you hit each click)
+//  - "1 frames" list in the top right
+//  - a "1 frames: N" banner every new attempt
+//  - a banner while the bot is scanning
+#include <Geode/Geode.hpp>
+
+#include <string>
+#include <vector>
+
+#include "Results.hpp"
+
+namespace fi {
+
+class FIOverlay : public cocos2d::CCNode {
+public:
+    static FIOverlay* find(PlayLayer* pl);
+    static FIOverlay* ensure(PlayLayer* pl);
+
+    void rebuild();               // after new results or option changes
+    void onPlayerProgress();      // every frame while playing
+    void onPlayerInput(PlayerObject* player, bool down, int button, bool player2);  // you clicked / released
+    void onReset();               // new attempt
+    void updateScanStatus();      // show/refresh/hide the scanning banner
+
+    static bool hiddenByKey();    // the toggle keybind hides everything
+    static void toggleHidden();
+
+protected:
+    enum class CountMode { AsYouClick, Passed, Whole };
+    enum class MarkerMode { OnClick, Always };
+
+    struct Ev {
+        float x = 0, y = 0;
+        int bucket = -1;          // -1 = couldn't be measured
+        bool sub = false;         // under 1 frame
+        bool down = true;
+        uint8_t button = 1;
+        bool player2 = false;
+        bool used = false;        // you already hit this one this attempt
+        double frames = 0;        // its window in frames
+        float px = 0;             // physics x when the bot did it
+        double time = 0;          // level time (s) when the bot did it
+        std::string text;
+        cocos2d::ccColor3B color;
+    };
+
+    bool init(PlayLayer* pl);
+    void buildMarkers();
+    void buildCounter(LevelResults const& r);
+    void buildHardest(LevelResults const& r);
+    void refreshCounts();
+    void applyVisibility();
+    void cullLabels();
+    void bump(int bucket, bool sub);
+    void drawCircle(cocos2d::CCNode* parent, cocos2d::CCDrawNode* draw, Ev const& e, cocos2d::CCPoint at, bool animate);
+    void showAttemptBanner();
+    void ding(Ev const& e);
+    cocos2d::CCNode* playerParent();
+
+    PlayLayer* m_pl = nullptr;
+    cocos2d::CCNode* m_markers = nullptr;   // shown-ahead markers (child of the player's parent layer)
+    cocos2d::CCNode* m_live = nullptr;      // circles from your own clicks this attempt
+    cocos2d::CCNode* m_counter = nullptr;
+    cocos2d::CCNode* m_hardest = nullptr;
+    cocos2d::CCNode* m_scanBox = nullptr;
+    cocos2d::CCLabelBMFont* m_scanLabel = nullptr;
+    cocos2d::CCLabelBMFont* m_debug = nullptr;
+    cocos2d::CCLayerColor* m_scanBar = nullptr;
+
+    CountMode m_countMode = CountMode::AsYouClick;
+    MarkerMode m_markerMode = MarkerMode::OnClick;
+    float m_scale = 1.f;
+
+    std::vector<Bucket> m_buckets;
+    std::vector<Ev> m_events;                            // counted inputs, sorted by x
+    std::vector<cocos2d::CCLabelBMFont*> m_countLabels;  // one per bucket, then "<1"
+    std::vector<int> m_totals;                           // per bucket (+1 for "<1")
+    std::vector<int> m_counts;                           // this attempt
+    size_t m_passedIdx = 0;
+    int m_oneFrames = 0, m_subFrames = 0;
+    std::vector<std::pair<float, cocos2d::CCNode*>> m_labels;  // ahead-marker labels sorted by x (only nearby ones drawn)
+    size_t m_visLo = 0, m_visHi = 0;
+};
+
+} // namespace fi
+
+#include "Popup.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+#include <Geode/binding/ButtonSprite.hpp>
+#include <Geode/binding/CCMenuItemToggler.hpp>
+#include <Geode/binding/PauseLayer.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+
+#include "Overlay.hpp"
+#include "Scan.hpp"
+#include "core/Macro.hpp"
+
+using namespace geode::prelude;
+
+namespace fi {
+
+namespace {
+struct ToggleDef { int tag; char const* key; bool def; };
+ToggleDef const kToggles[] = {
+    {1, "show-markers", true},
+    {2, "show-counter", true},
+    {3, "show-hardest", true},
+    {4, "exact-mode", false},
+};
+
+double parseNum(std::string const& s, double def) {
+    if (s.empty()) return def;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || !(v > 0)) return def;
+    return v;
+}
+
+std::string fmtNum(double v) { return fmt::format("{:g}", v); }
+} // namespace
+
+FIPopup* FIPopup::create(PauseLayer* pause) {
+    auto ret = new FIPopup();
+    if (ret->init(pause)) {
+        ret->autorelease();
+        return ret;
+    }
+    delete ret;
+    return nullptr;
+}
+
+void FIPopup::addToggle(char const* key, char const* text, bool def, CCPoint pos, int tag) {
+    auto tog = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(FIPopup::onToggle), 0.55f);
+    tog->setTag(tag);
+    tog->toggle(Mod::get()->getSavedValue<bool>(key, def));
+    m_buttonMenu->addChildAtPosition(tog, Anchor::Center, pos);
+    auto lbl = CCLabelBMFont::create(text, "bigFont.fnt");
+    lbl->setScale(0.32f);
+    lbl->setAnchorPoint({0.f, 0.5f});
+    m_mainLayer->addChildAtPosition(lbl, Anchor::Center, pos + CCPoint(13.f, 0.f));
+}
+
+bool FIPopup::init(PauseLayer* pause) {
+    if (!Popup::init(390.f, 270.f)) return false;
+    m_pause = pause;
+    this->setTitle("Frame Inspector");
+
+    // macro row
+    auto macroTitle = CCLabelBMFont::create("Macro:", "goldFont.fnt");
+    macroTitle->setScale(0.55f);
+    macroTitle->setAnchorPoint({0.f, 0.5f});
+    m_mainLayer->addChildAtPosition(macroTitle, Anchor::Center, {-180.f, 82.f});
+
+    m_macroLabel = CCLabelBMFont::create("", "bigFont.fnt");
+    m_macroLabel->setAnchorPoint({0.f, 0.5f});
+    m_mainLayer->addChildAtPosition(m_macroLabel, Anchor::Center, {-128.f, 82.f});
+
+    m_infoLabel = CCLabelBMFont::create("", "chatFont.fnt");
+    m_infoLabel->setAnchorPoint({0.f, 0.5f});
+    m_infoLabel->setScale(0.6f);
+    m_mainLayer->addChildAtPosition(m_infoLabel, Anchor::Center, {-180.f, 64.f});
+
+    auto loadSpr = ButtonSprite::create("Load", "goldFont.fnt", "GJ_button_04.png", 0.8f);
+    loadSpr->setScale(0.7f);
+    auto loadBtn = CCMenuItemSpriteExtra::create(loadSpr, this, menu_selector(FIPopup::onLoadMacro));
+    m_buttonMenu->addChildAtPosition(loadBtn, Anchor::Center, {158.f, 82.f});
+
+    // numbers
+    auto& sc = ScanController::get();
+    double tps = Mod::get()->getSavedValue<double>("tps", sc.macro ? sc.macro->tps : 240.0);
+    double fps = Mod::get()->getSavedValue<double>("fps", 60.0);
+    double maxF = Mod::get()->getSavedValue<double>("max-frames", 16.0);
+
+    m_tps = TextInput::create(80.f, "TPS");
+    m_tps->setLabel("TPS (physics)");
+    m_tps->setCommonFilter(CommonFilter::Float);
+    m_tps->setString(fmtNum(tps));
+    m_tps->setCallback([](std::string const& s) {
+        double v = parseNum(s, 0);
+        if (v > 0) Mod::get()->setSavedValue<double>("tps", v);
+    });
+    m_mainLayer->addChildAtPosition(m_tps, Anchor::Center, {-120.f, 22.f});
+
+    m_fps = TextInput::create(80.f, "FPS");
+    m_fps->setLabel("FPS (frame size)");
+    m_fps->setCommonFilter(CommonFilter::Float);
+    m_fps->setString(fmtNum(fps));
+    m_fps->setCallback([this](std::string const& s) {
+        double v = parseNum(s, 0);
+        if (!(v > 0)) return;
+        Mod::get()->setSavedValue<double>("fps", v);
+        // windows are stored in ticks, so a new FPS only changes how they're shown: no rescan needed
+        auto& sc = ScanController::get();
+        if (sc.results) {
+            sc.results->fps = v;
+            std::string err;
+            saveResults(*sc.results, err);
+            if (auto pl = PlayLayer::get())
+                if (auto ov = FIOverlay::find(pl)) ov->rebuild();
+            this->refresh();
+        }
+    });
+    m_mainLayer->addChildAtPosition(m_fps, Anchor::Center, {0.f, 22.f});
+
+    m_max = TextInput::create(80.f, "16");
+    m_max->setLabel("Max window (frames)");
+    m_max->setCommonFilter(CommonFilter::Float);
+    m_max->setString(fmtNum(maxF));
+    m_max->setCallback([](std::string const& s) {
+        double v = parseNum(s, 0);
+        if (v > 0) Mod::get()->setSavedValue<double>("max-frames", v);
+    });
+    m_mainLayer->addChildAtPosition(m_max, Anchor::Center, {120.f, 22.f});
+
+    // toggles
+    addToggle("show-markers", "Markers", true, {-170.f, -22.f}, 1);
+    addToggle("show-counter", "Counter", true, {-78.f, -22.f}, 2);
+    addToggle("show-hardest", "Hardest", true, {14.f, -22.f}, 3);
+    addToggle("exact-mode", "Exact (slow)", false, {106.f, -22.f}, 4);
+
+    m_resultLabel = CCLabelBMFont::create("", "chatFont.fnt");
+    m_resultLabel->setScale(0.62f);
+    m_mainLayer->addChildAtPosition(m_resultLabel, Anchor::Center, {0.f, -56.f});
+
+    // bottom buttons
+    auto clearSpr = ButtonSprite::create("Clear", "goldFont.fnt", "GJ_button_06.png", 0.8f);
+    clearSpr->setScale(0.75f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(clearSpr, this, menu_selector(FIPopup::onClear)),
+                                     Anchor::Bottom, {-50.f, 28.f});
+
+    auto rangesSpr = ButtonSprite::create("Ranges", "goldFont.fnt", "GJ_button_05.png", 0.8f);
+    rangesSpr->setScale(0.75f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(rangesSpr, this, menu_selector(FIPopup::onRanges)),
+                                     Anchor::Bottom, {-135.f, 28.f});
+
+    m_scanSpr = ButtonSprite::create("Scan level", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+    m_scanSpr->setScale(0.85f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(m_scanSpr, this, menu_selector(FIPopup::onScan)),
+                                     Anchor::Bottom, {70.f, 28.f});
+
+    auto helpSpr = CCSprite::createWithSpriteFrameName("GJ_infoIcon_001.png");
+    helpSpr->setScale(0.7f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(helpSpr, this, menu_selector(FIPopup::onHelp)),
+                                     Anchor::BottomRight, {-22.f, 22.f});
+
+    this->refresh();
+    return true;
+}
+
+void FIPopup::refresh() {
+    auto& sc = ScanController::get();
+    if (sc.macro) {
+        m_macroLabel->setString(sc.macro->name.c_str());
+        m_macroLabel->limitLabelWidth(260.f, 0.45f, 0.1f);
+        auto info = fmt::format("{} - {} inputs - {:g} TPS in file{}", sc.macro->format, sc.macro->inputs.size(), sc.macro->tps,
+                                sc.macro->bot.empty() ? "" : " - " + sc.macro->bot);
+        if (sc.macro->practiceDeaths > 0) info += " - has practice deaths!";
+        m_infoLabel->setString(info.c_str());
+    } else {
+        m_macroLabel->setString("(none loaded)");
+        m_macroLabel->limitLabelWidth(260.f, 0.45f, 0.1f);
+        m_infoLabel->setString("Supports .gdr .gdr2 .json (GDR / Mega Hack / TASBot) .zbf .re3 .slc .txt .xd");
+    }
+    m_infoLabel->limitLabelWidth(360.f, 0.6f, 0.2f);
+
+    std::string res;
+    auto pl = PlayLayer::get();
+    if (sc.scanning()) {
+        res = fmt::format("Scanning... {}", sc.statusText());
+    } else if (sc.results && pl && sc.resultsLevelKey == ScanController::levelKey(pl)) {
+        auto const& r = *sc.results;
+        int sub = 0, bad = 0;
+        double hardest = 1e9;
+        for (auto const& e : r.events) {
+            if (e.status != EventStatus::Ok) { bad++; continue; }
+            double f = r.framesOf(e);
+            if (!e.capped) hardest = std::min(hardest, f);
+            if (!e.capped && f < 1.0) sub++;
+        }
+        res = fmt::format("This level: {} inputs scanned with {} ({:g} TPS, shown at {:g} FPS)\n", r.events.size(),
+                          r.macroName.empty() ? "a macro" : r.macroName, r.tps, r.fps);
+        res += fmt::format("Hardest: {}   Under 1 frame: {}", hardest < 1e8 ? fmt::format("{:.2f}f", hardest) : std::string("-"), sub);
+        if (bad) res += fmt::format("   Unclear: {}", bad);
+        if (r.offset != 0) res += fmt::format("   (frame offset {:+})", r.offset);
+    } else {
+        res = "No scan for this level yet. Load a macro that beats it, then Scan.";
+    }
+    m_resultLabel->setString(res.c_str());
+    m_resultLabel->limitLabelWidth(370.f, 0.62f, 0.2f);
+    m_scanSpr->setString(sc.scanning() ? "Stop scan" : "Scan level");
+}
+
+void FIPopup::onToggle(CCObject* sender) {
+    auto tog = static_cast<CCMenuItemToggler*>(sender);
+    for (auto const& t : kToggles) {
+        if (t.tag != tog->getTag()) continue;
+        // the toggler flips its state after this callback, so the new value is the opposite of the current one
+        Mod::get()->setSavedValue<bool>(t.key, !tog->isToggled());
+    }
+    if (auto pl = PlayLayer::get())
+        if (auto ov = FIOverlay::find(pl)) ov->rebuild();
+}
+
+void FIPopup::onLoadMacro(CCObject*) {
+    file::FilePickOptions opts;
+    opts.filters.push_back({"Macros", {"*.gdr", "*.gdr2", "*.json", "*.zbf", "*.re3", "*.slc", "*.txt", "*.xd"}});
+    auto last = Mod::get()->getSavedValue<std::string>("last-macro-dir", "");
+    std::error_code ec;
+    if (!last.empty() && std::filesystem::exists(last, ec)) opts.defaultPath = std::filesystem::path(last);
+    else opts.defaultPath = dirs::getGameDir();
+
+    m_pick.spawn(file::pick(file::PickMode::OpenFile, opts), [this](file::PickResult res) {
+        if (res.isErr()) {
+            FLAlertLayer::create("Frame Inspector", fmt::format("Couldn't open the file picker: {}", res.unwrapErr()), "OK")->show();
+            return;
+        }
+        auto picked = std::move(res).unwrap();
+        if (!picked) return;  // cancelled
+        auto loaded = loadMacroFile(*picked);
+        if (!loaded.ok) {
+            FLAlertLayer::create("Frame Inspector", loaded.error, "OK")->show();
+            return;
+        }
+        auto& sc = ScanController::get();
+        sc.macro = std::move(loaded.macro);
+        sc.macroPath = picked->string();
+        Mod::get()->setSavedValue<std::string>("last-macro-dir", picked->parent_path().string());
+        // use the TPS stored in the macro
+        m_tps->setString(fmtNum(sc.macro->tps));
+        Mod::get()->setSavedValue<double>("tps", sc.macro->tps);
+        this->refresh();
+    });
+}
+
+void FIPopup::onScan(CCObject*) {
+    auto& sc = ScanController::get();
+    if (sc.scanning()) {
+        sc.stop(true);
+        this->refresh();
+        return;
+    }
+    auto pl = PlayLayer::get();
+    ScanConfig cfg;
+    cfg.tps = parseNum(m_tps->getString(), sc.macro ? sc.macro->tps : 240);
+    cfg.fps = parseNum(m_fps->getString(), 60);
+    cfg.maxFrames = parseNum(m_max->getString(), 16);
+    cfg.exactOnly = Mod::get()->getSavedValue<bool>("exact-mode", false);
+    cfg.includeReleases = Mod::get()->getSettingValue<bool>("scan-releases");
+    cfg.extraTicks = static_cast<int>(Mod::get()->getSettingValue<int64_t>("extra-survive-ticks"));
+
+    std::string err;
+    if (!sc.start(pl, cfg, err)) {
+        FLAlertLayer::create("Frame Inspector", err, "OK")->show();
+        return;
+    }
+    auto pause = m_pause;
+    this->onClose(nullptr);
+    if (pause) pause->onResume(nullptr);  // the scan runs while the game is unpaused
+}
+
+void FIPopup::onClear(CCObject*) {
+    auto& sc = ScanController::get();
+    auto pl = PlayLayer::get();
+    if (!pl) return;
+    createQuickPopup("Frame Inspector", "Delete the saved scan for this level?", "Cancel", "Delete", [this, pl](FLAlertLayer*, bool yes) {
+        if (!yes) return;
+        auto& sc = ScanController::get();
+        deleteResults(ScanController::levelKey(pl));
+        sc.results.reset();
+        if (auto ov = FIOverlay::find(pl)) ov->rebuild();
+        this->refresh();
+    });
+    (void)sc;
+}
+
+void FIPopup::onRanges(CCObject*) {
+    if (auto p = FIRangesPopup::create()) p->show();
+}
+
+void FIPopup::onHelp(CCObject*) {
+    FLAlertLayer::create(nullptr, "How it works",
+        "The bot replays your macro, then moves <cy>one click at a time</c> earlier and later, tick by tick, "
+        "while every other click keeps its timing. A click's <cg>window</c> is how many ticks it can be off and the player "
+        "still survives until their next click.\n\n"
+        "frames = ticks x FPS / TPS, so at 240 TPS and 60 FPS one tick is <cp>0.25 frames</c>. Anything under 1 frame is "
+        "listed in the top right.\n\n"
+        "TPS must match the macro. Practice mode and start positions must be off. Releases get markers too (smaller rings). "
+        "<co>?</c> markers mean the bot couldn't reproduce that moment exactly (usually random triggers).",
+        "OK", nullptr, 380.f)->show();
+}
+
+// ------------------------------------------------------------------ counter ranges editor
+
+namespace {
+constexpr int kRemoveTagBase = 5000;
+std::string joinStarts(std::vector<int> const& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); i++) out += (i ? "," : "") + std::to_string(v[i]);
+    return out;
+}
+} // namespace
+
+FIRangesPopup* FIRangesPopup::create() {
+    auto ret = new FIRangesPopup();
+    if (ret->setup()) {
+        ret->autorelease();
+        return ret;
+    }
+    delete ret;
+    return nullptr;
+}
+
+double FIRangesPopup::scanMax() const {
+    auto& sc = ScanController::get();
+    auto pl = PlayLayer::get();
+    if (sc.results && pl && sc.resultsLevelKey == ScanController::levelKey(pl)) return sc.results->maxFrames();
+    return Mod::get()->getSavedValue<double>("max-frames", 16.0);
+}
+
+bool FIRangesPopup::setup() {
+    if (!Popup::init(380.f, 250.f)) return false;
+    this->setTitle("Counter ranges");
+
+    m_starts = parseBucketStarts(Mod::get()->getSettingValue<std::string>("counter-rows"));
+    m_end = Mod::get()->getSettingValue<double>("counter-max");
+
+    auto help = CCLabelBMFont::create("Each box is one row of the top-left counter. X removes a row.", "chatFont.fnt");
+    help->setScale(0.6f);
+    m_mainLayer->addChildAtPosition(help, Anchor::Center, {0.f, 78.f});
+
+    m_chips = CCNode::create();
+    m_mainLayer->addChildAtPosition(m_chips, Anchor::Center, {0.f, 40.f});
+
+    m_addInput = TextInput::create(70.f, "e.g. 15");
+    m_addInput->setLabel("New row starts at");
+    m_addInput->setCommonFilter(CommonFilter::Uint);
+    m_mainLayer->addChildAtPosition(m_addInput, Anchor::Center, {-120.f, -18.f});
+    auto addSpr = ButtonSprite::create("Add", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+    addSpr->setScale(0.6f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(addSpr, this, menu_selector(FIRangesPopup::onAdd)),
+                                     Anchor::Center, {-55.f, -18.f});
+
+    m_endInput = TextInput::create(70.f, "0");
+    m_endInput->setLabel("Counter ends at");
+    m_endInput->setCommonFilter(CommonFilter::Float);
+    m_endInput->setString(fmt::format("{:g}", m_end));
+    m_endInput->setCallback([this](std::string const& txt) {
+        char* end = nullptr;
+        double v = std::strtod(txt.c_str(), &end);
+        m_end = (end != txt.c_str() && v >= 1) ? std::floor(v) : 0;
+        this->rebuildChips();
+    });
+    m_mainLayer->addChildAtPosition(m_endInput, Anchor::Center, {90.f, -18.f});
+
+    m_note = CCLabelBMFont::create("", "chatFont.fnt");
+    m_note->setScale(0.55f);
+    m_mainLayer->addChildAtPosition(m_note, Anchor::Center, {0.f, -50.f});
+
+    struct P { char const* name; int tag; };
+    P presets[] = {{"Default", 1}, {"1-3 + 4+", 2}, {"15-30", 3}};
+    float px = -110.f;
+    for (auto const& pr : presets) {
+        auto spr = ButtonSprite::create(pr.name, "bigFont.fnt", "GJ_button_04.png", 0.6f);
+        spr->setScale(0.55f);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(FIRangesPopup::onPreset));
+        btn->setTag(pr.tag);
+        m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {px, -76.f});
+        px += 110.f;
+    }
+
+    auto saveSpr = ButtonSprite::create("Save", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+    saveSpr->setScale(0.85f);
+    m_buttonMenu->addChildAtPosition(CCMenuItemSpriteExtra::create(saveSpr, this, menu_selector(FIRangesPopup::onSave)),
+                                     Anchor::Bottom, {0.f, 24.f});
+
+    this->rebuildChips();
+    return true;
+}
+
+void FIRangesPopup::rebuildChips() {
+    m_chips->removeAllChildren();
+    // old remove buttons
+    std::vector<CCNode*> old;
+    for (auto child : CCArrayExt<CCNode*>(m_buttonMenu->getChildren()))
+        if (child->getTag() >= kRemoveTagBase) old.push_back(child);
+    for (auto n : old) n->removeFromParent();
+
+    double scanned = scanMax();
+    double end = m_end >= 1 ? m_end : scanned;
+    auto buckets = makeBuckets(end, m_starts);
+
+    // lay the rows out in up to two lines
+    size_t perLine = buckets.size() > 7 ? (buckets.size() + 1) / 2 : buckets.size();
+    float gap = 46.f;
+    for (size_t i = 0; i < buckets.size(); i++) {
+        size_t line = perLine ? i / perLine : 0;
+        size_t col = perLine ? i % perLine : i;
+        size_t inLine = std::min(perLine, buckets.size() - line * perLine);
+        float x = (static_cast<float>(col) - (static_cast<float>(inLine) - 1.f) / 2.f) * gap;
+        float y = line == 0 ? 0.f : -34.f;
+        if (buckets.size() > perLine) y += 14.f;
+
+        auto box = CCLayerColor::create({0, 0, 0, 90}, 42.f, 22.f);
+        box->setPosition(x - 21.f, y - 11.f);
+        m_chips->addChild(box);
+        auto lbl = CCLabelBMFont::create(buckets[i].label.c_str(), "bigFont.fnt");
+        lbl->setColor(buckets[i].color);
+        lbl->limitLabelWidth(38.f, 0.45f, 0.2f);
+        lbl->setPosition(x, y);
+        m_chips->addChild(lbl);
+
+        // the first row (1) and the last row (N+) can't be removed
+        if (i > 0 && i + 1 < buckets.size()) {
+            auto x_ = CCSprite::createWithSpriteFrameName("GJ_deleteIcon_001.png");
+            x_->setScale(0.35f);
+            auto btn = CCMenuItemSpriteExtra::create(x_, this, menu_selector(FIRangesPopup::onRemove));
+            btn->setTag(kRemoveTagBase + static_cast<int>(buckets[i].lo));
+            m_buttonMenu->addChildAtPosition(btn, Anchor::Center, {x + 19.f, 40.f + y + 10.f});
+        }
+    }
+
+    std::string note;
+    if (m_end >= 1 && m_end > scanned + 1e-9)
+        note = fmt::format("Your scan only measured up to {:g} frames - set Max window to {:g} and scan again to see {:g}+", scanned, m_end, m_end);
+    else if (m_end >= 1)
+        note = fmt::format("Everything {:g} frames or more goes in the last row", m_end);
+    else
+        note = fmt::format("Counter ends at 0 = up to your Max window ({:g})", scanned);
+    m_note->setString(note.c_str());
+    m_note->setColor(m_end >= 1 && m_end > scanned + 1e-9 ? ccColor3B{255, 190, 80} : ccColor3B{220, 220, 220});
+    m_note->limitLabelWidth(360.f, 0.55f, 0.2f);
+}
+
+void FIRangesPopup::onAdd(CCObject*) {
+    auto txt = m_addInput->getString();
+    int v = std::atoi(txt.c_str());
+    if (v < 2) {
+        FLAlertLayer::create("Counter ranges", "Type a number of frames, 2 or more (1 is always the first row).", "OK")->show();
+        return;
+    }
+    m_starts.push_back(v);
+    m_starts = parseBucketStarts(joinStarts(m_starts));
+    m_addInput->setString("");
+    this->rebuildChips();
+}
+
+void FIRangesPopup::onRemove(CCObject* sender) {
+    int v = static_cast<CCNode*>(sender)->getTag() - kRemoveTagBase;
+    m_starts.erase(std::remove(m_starts.begin(), m_starts.end(), v), m_starts.end());
+    if (m_starts.empty()) m_starts = {1};
+    this->rebuildChips();
+}
+
+void FIRangesPopup::onPreset(CCObject* sender) {
+    switch (static_cast<CCNode*>(sender)->getTag()) {
+        case 1: m_starts = {1, 2, 3, 4, 5, 7, 9, 16}; m_end = 0; break;
+        case 2: m_starts = {1, 2, 3}; m_end = 4; break;
+        case 3: m_starts = {1, 2, 3, 4, 5, 7, 9, 15}; m_end = 31; break;
+        default: break;
+    }
+    m_endInput->setString(fmt::format("{:g}", m_end));
+    this->rebuildChips();
+}
+
+void FIRangesPopup::onSave(CCObject*) {
+    Mod::get()->setSettingValue<std::string>("counter-rows", joinStarts(m_starts));
+    Mod::get()->setSettingValue<double>("counter-max", m_end);
+    if (auto pl = PlayLayer::get())
+        if (auto ov = FIOverlay::find(pl)) ov->rebuild();
+    this->onClose(nullptr);
+}
+
+} // namespace fi
+
+#pragma once
+// The menu opened from the pause screen: load a macro, set TPS / FPS / max window, scan, toggle what's shown.
+#include <Geode/Geode.hpp>
+#include <Geode/ui/Popup.hpp>
+#include <Geode/ui/TextInput.hpp>
+#include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
+
+namespace fi {
+
+class FIPopup : public geode::Popup {
+public:
+    static FIPopup* create(PauseLayer* pause);
+
+protected:
+    bool init(PauseLayer* pause);
+    void onLoadMacro(cocos2d::CCObject*);
+    void onScan(cocos2d::CCObject*);
+    void onClear(cocos2d::CCObject*);
+    void onToggle(cocos2d::CCObject*);
+    void onHelp(cocos2d::CCObject*);
+    void onRanges(cocos2d::CCObject*);
+    void refresh();
+    void addToggle(char const* key, char const* text, bool def, cocos2d::CCPoint pos, int tag);
+
+    PauseLayer* m_pause = nullptr;
+    cocos2d::CCLabelBMFont* m_macroLabel = nullptr;
+    cocos2d::CCLabelBMFont* m_infoLabel = nullptr;
+    cocos2d::CCLabelBMFont* m_resultLabel = nullptr;
+    geode::TextInput* m_tps = nullptr;
+    geode::TextInput* m_fps = nullptr;
+    geode::TextInput* m_max = nullptr;
+    ButtonSprite* m_scanSpr = nullptr;
+    geode::async::TaskHolder<geode::utils::file::PickResult> m_pick;
+};
+
+// "Counter ranges": choose which frame counts get their own row in the top-left counter (e.g. 9-14, 15-30, 31+).
+class FIRangesPopup : public geode::Popup {
+public:
+    static FIRangesPopup* create();
+
+protected:
+    bool setup();  // (not named init: that would override CCNode::init)
+    void rebuildChips();
+    void onAdd(cocos2d::CCObject*);
+    void onRemove(cocos2d::CCObject*);
+    void onPreset(cocos2d::CCObject*);
+    void onSave(cocos2d::CCObject*);
+    double scanMax() const;
+
+    std::vector<int> m_starts;
+    double m_end = 0;  // 0 = up to the max window you scanned with
+    cocos2d::CCNode* m_chips = nullptr;
+    cocos2d::CCLabelBMFont* m_note = nullptr;
+    geode::TextInput* m_addInput = nullptr;
+    geode::TextInput* m_endInput = nullptr;
+};
+
+} // namespace fi
+
+#include "Results.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+using namespace geode::prelude;
+
+namespace fi {
+
+std::vector<int> parseBucketStarts(std::string const& text) {
+    std::vector<int> out;
+    int cur = -1;
+    for (char c : text + ",") {
+        if (c >= '0' && c <= '9') cur = (cur < 0 ? 0 : cur * 10) + (c - '0');
+        else if (cur >= 0) { if (cur >= 1 && cur < 100000) out.push_back(cur); cur = -1; }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.empty() || out[0] != 1) out.insert(out.begin(), 1);
+    return out;
+}
+
+std::vector<Bucket> makeBuckets(double maxFrames, std::vector<int> const& startsIn) {
+    // colours follow the usual frame-window counter: red = frame perfect ... blue = free
+    static cocos2d::ccColor3B const palette[] = {
+        {255, 70, 70},    // 1
+        {255, 150, 60},   // 2
+        {255, 222, 70},   // 3
+        {255, 255, 255},  // 4
+        {90, 230, 120},   // 5-6
+        {70, 225, 215},   // 7-8
+        {150, 130, 255},  // 9-15
+        {255, 140, 200},  // extra rows
+        {190, 255, 110},
+    };
+    constexpr size_t kPalette = sizeof(palette) / sizeof(palette[0]);
+    cocos2d::ccColor3B const topColor = {120, 190, 255};
+
+    auto starts = startsIn.empty() ? std::vector<int>{1, 2, 3, 4, 5, 7, 9, 16} : startsIn;
+    double cap = std::max(1.0, std::floor(maxFrames + 1e-9));
+    std::vector<Bucket> out;
+    for (size_t i = 0; i < starts.size(); i++) {
+        if (starts[i] >= cap) break;
+        Bucket b;
+        b.lo = starts[i];
+        b.color = palette[std::min(i, kPalette - 1)];
+        out.push_back(b);
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        double hi = i + 1 < out.size() ? out[i + 1].lo : cap;
+        out[i].hi = hi;
+        int a = static_cast<int>(out[i].lo), z = static_cast<int>(hi) - 1;
+        out[i].label = a == z ? fmt::format("{}", a) : fmt::format("{}-{}", a, z);
+    }
+    Bucket top;
+    top.lo = cap;
+    top.hi = 1e18;
+    top.label = fmt::format("{}+", static_cast<int>(cap));
+    top.color = topColor;
+    out.push_back(top);
+    return out;
+}
+
+int bucketOf(std::vector<Bucket> const& buckets, double frames, bool capped) {
+    if (buckets.empty()) return -1;
+    if (capped) return static_cast<int>(buckets.size()) - 1;
+    double f = std::max(1.0, std::floor(frames + 1e-9));
+    for (size_t i = 0; i < buckets.size(); i++)
+        if (f >= buckets[i].lo && f < buckets[i].hi) return static_cast<int>(i);
+    return static_cast<int>(buckets.size()) - 1;
+}
+
+cocos2d::ccColor3B subFrameColor() { return {255, 60, 210}; }
+cocos2d::ccColor3B unreliableColor() { return {140, 140, 140}; }
+
+std::string windowText(LevelResults const& r, EventResult const& e, bool decimals) {
+    if (e.status != EventStatus::Ok) return "?";
+    double f = r.framesOf(e);
+    if (e.capped) return fmt::format("{}+", static_cast<int>(std::floor(r.maxFrames() + 1e-9)));
+    if (f < 1.0) return fmt::format("{:.2f}", f);
+    if (decimals) return fmt::format("{:.1f}", f);
+    return fmt::format("{}", static_cast<int>(std::floor(f + 1e-9)));
+}
+
+std::string levelKeyFor(int levelID, std::string const& levelName) {
+    if (levelID > 0) return fmt::format("id_{}", levelID);
+    std::string safe;
+    for (char c : levelName) safe += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+    if (safe.size() > 40) safe.resize(40);
+    return fmt::format("local_{}_{:08x}", safe, static_cast<uint32_t>(std::hash<std::string>{}(levelName)));
+}
+
+std::filesystem::path resultsPath(std::string const& levelKey) {
+    return Mod::get()->getSaveDir() / "results" / (levelKey + ".json");
+}
+
+bool saveResults(LevelResults const& r, std::string& err) {
+    auto ev = matjson::Value::array();
+    for (auto const& e : r.events) {
+        auto a = matjson::Value::array();
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.frame)));
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.button)));
+        a.push(matjson::Value(e.player2));
+        a.push(matjson::Value(e.down));
+        a.push(matjson::Value(static_cast<double>(e.x)));
+        a.push(matjson::Value(static_cast<double>(e.y)));
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.left)));
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.right)));
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.windowTicks)));
+        int flags = (e.capped ? 1 : 0) | (e.limited ? 2 : 0) | (e.exact ? 4 : 0);
+        a.push(matjson::Value(static_cast<std::intmax_t>(flags)));
+        a.push(matjson::Value(static_cast<std::intmax_t>(e.status)));
+        a.push(matjson::Value(static_cast<double>(e.px)));
+        a.push(matjson::Value(e.time));
+        ev.push(a);
+    }
+    auto root = matjson::makeObject({
+        {"version", 2},
+        {"levelKey", r.levelKey},
+        {"levelName", r.levelName},
+        {"macro", r.macroName},
+        {"tps", r.tps},
+        {"fps", r.fps},
+        {"maxTicks", r.maxTicks},
+        {"offset", r.offset},
+        {"endDetected", r.endDetected},
+        {"events", ev},
+    });
+    auto path = resultsPath(r.levelKey);
+    if (auto res = file::createDirectoryAll(path.parent_path()); res.isErr()) { err = res.unwrapErr(); return false; }
+    if (auto res = file::writeStringSafe(path, root.dump(0)); res.isErr()) { err = res.unwrapErr(); return false; }
+    return true;
+}
+
+std::optional<LevelResults> loadResults(std::string const& levelKey) {
+    auto path = resultsPath(levelKey);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return std::nullopt;
+    auto text = file::readString(path);
+    if (text.isErr()) return std::nullopt;
+    auto parsed = matjson::parse(text.unwrap());
+    if (parsed.isErr()) return std::nullopt;
+    auto root = parsed.unwrap();
+    LevelResults r;
+    r.levelKey = levelKey;
+    r.levelName = root["levelName"].asString().unwrapOr("");
+    r.macroName = root["macro"].asString().unwrapOr("");
+    r.tps = root["tps"].asDouble().unwrapOr(240);
+    r.fps = root["fps"].asDouble().unwrapOr(60);
+    r.maxTicks = static_cast<int>(root["maxTicks"].asInt().unwrapOr(64));
+    r.offset = static_cast<int>(root["offset"].asInt().unwrapOr(0));
+    r.endDetected = root["endDetected"].asBool().unwrapOr(true);
+    r.version = static_cast<int>(root["version"].asInt().unwrapOr(1));
+    if (!(r.tps > 0) || !(r.fps > 0) || r.maxTicks <= 0) return std::nullopt;
+    auto events = root["events"].asArray();
+    if (events.isErr()) return std::nullopt;
+    for (auto const& a : events.unwrap()) {
+        if (!a.isArray() || a.size() < 11) continue;
+        EventResult e;
+        e.frame = a[0].asInt().unwrapOr(0);
+        e.button = static_cast<uint8_t>(a[1].asInt().unwrapOr(1));
+        e.player2 = a[2].asBool().unwrapOr(false);
+        e.down = a[3].asBool().unwrapOr(true);
+        e.x = static_cast<float>(a[4].asDouble().unwrapOr(0));
+        e.y = static_cast<float>(a[5].asDouble().unwrapOr(0));
+        e.left = static_cast<int>(a[6].asInt().unwrapOr(0));
+        e.right = static_cast<int>(a[7].asInt().unwrapOr(0));
+        e.windowTicks = static_cast<int>(a[8].asInt().unwrapOr(1));
+        int flags = static_cast<int>(a[9].asInt().unwrapOr(0));
+        e.capped = flags & 1;
+        e.limited = flags & 2;
+        e.exact = flags & 4;
+        e.status = a[10].asInt().unwrapOr(0) == 0 ? EventStatus::Ok : EventStatus::Unreliable;
+        if (a.size() >= 13) {
+            e.px = static_cast<float>(a[11].asDouble().unwrapOr(0));
+            e.time = a[12].asDouble().unwrapOr(-1);
+        } else {
+            e.px = e.x;
+            e.time = -1;
+        }
+        r.events.push_back(e);
+    }
+    return r;
+}
+
+bool deleteResults(std::string const& levelKey) {
+    std::error_code ec;
+    return std::filesystem::remove(resultsPath(levelKey), ec);
+}
+
+} // namespace fi
+
+#pragma once
+// Scan results for one level: saving/loading and turning tick windows into frame buckets.
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <Geode/Geode.hpp>
+
+#include "core/Engine.hpp"
+
+namespace fi {
+
+struct LevelResults {
+    std::string levelKey;
+    std::string levelName;
+    std::string macroName;
+    double tps = 240;
+    double fps = 60;          // display FPS (can be changed later without rescanning)
+    int maxTicks = 64;        // cap used while scanning
+    int offset = 0;
+    bool endDetected = true;
+    std::vector<EventResult> events;
+    int version = 2;          // 1 = scanned before v1.3 (no physics x / time per click)
+
+    double framesOf(EventResult const& e) const { return e.windowTicks * fps / tps; }
+    double maxFrames() const { return maxTicks * fps / tps; }
+};
+
+struct Bucket {
+    double lo = 1;            // frames, inclusive
+    double hi = 1e9;          // exclusive
+    std::string label;
+    cocos2d::ccColor3B color;
+};
+
+// Buckets like the classic counter: 1, 2, 3, 4, 5-6, 7-8, 9-15, 16+ (top one follows the max window).
+// `starts` = first frame count of each row, e.g. {1,2,3,4,5,7,9,16}; rows at or above the max are merged into "max+".
+std::vector<Bucket> makeBuckets(double maxFrames, std::vector<int> const& starts);
+std::vector<int> parseBucketStarts(std::string const& text);  // "1,2,3,4,5,7,9,16" -> {1,2,...}
+int bucketOf(std::vector<Bucket> const& buckets, double frames, bool capped);
+cocos2d::ccColor3B subFrameColor();
+cocos2d::ccColor3B unreliableColor();
+
+// Text shown on a marker: "0.25", "3", "16+" ...
+std::string windowText(LevelResults const& r, EventResult const& e, bool decimals);
+
+std::string levelKeyFor(int levelID, std::string const& levelName);
+std::filesystem::path resultsPath(std::string const& levelKey);
+bool saveResults(LevelResults const& r, std::string& err);
+std::optional<LevelResults> loadResults(std::string const& levelKey);
+bool deleteResults(std::string const& levelKey);
+
+} // namespace fi
+
+#include "Scan.hpp"
+
+#include <chrono>
+
+#include <Geode/binding/CheckpointObject.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
+#include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/PlayLayer.hpp>
+#include <Geode/binding/PlayerObject.hpp>
+#include <Geode/ui/Notification.hpp>
+
+#include "Overlay.hpp"
+
+using namespace geode::prelude;
+
+namespace fi {
+
+// ------------------------------------------------------------------ backend: the real game
+
+void GeodeBackend::restartFromStart() {
+    selfReset = true;
+    pl->m_isPracticeMode = false;
+    pl->resetLevelFromStart();
+    selfReset = false;
+    pl->m_levelEndAnimationStarted = false;
+}
+
+bool GeodeBackend::makeCheckpoint() {
+    auto cp = pl->createCheckpoint();
+    if (!cp) return false;
+    cp->retain();
+    dropCheckpoint();
+    m_cp = cp;
+    return true;
+}
+
+void GeodeBackend::dropCheckpoint() {
+    if (m_cp) {
+        if (pl && static_cast<cocos2d::CCObject*>(pl->m_currentCheckpoint) == m_cp) pl->m_currentCheckpoint = nullptr;
+        m_cp->release();
+        m_cp = nullptr;
+    }
+}
+
+bool GeodeBackend::restoreCheckpoint() {
+    if (!m_cp || !pl->m_checkpointArray) return false;
+    // Let the game do a normal practice-mode respawn onto our save state, then switch practice back off.
+    // (Practice stays off while ticking, so the game never places its own checkpoints.)
+    pl->m_checkpointArray->addObject(m_cp);
+    selfReset = true;
+    pl->m_isPracticeMode = true;
+    pl->resetLevel();
+    pl->m_isPracticeMode = false;
+    selfReset = false;
+    pl->m_checkpointArray->removeObject(m_cp, true);
+    // the game may keep a plain pointer to the checkpoint it just loaded; ours can be freed later
+    if (static_cast<cocos2d::CCObject*>(pl->m_currentCheckpoint) == m_cp) pl->m_currentCheckpoint = nullptr;
+    pl->m_levelEndAnimationStarted = false;  // every save state is before the level end
+    return true;
+}
+
+int64_t GeodeBackend::progress() const {
+    return static_cast<int64_t>(pl->m_gameState.m_currentProgress);
+}
+
+void GeodeBackend::stepTick() {
+    if (!tickFn) return;
+    inTick = true;
+    tickFn(static_cast<float>(1.0 / tps));
+    inTick = false;
+}
+
+CCPoint objectLayerPos(PlayLayer* pl, PlayerObject* p) {
+    // where the player is drawn, in the object layer's space (that's where the circles live)
+    auto pos = p->getPosition();
+    auto parent = p->getParent();
+    auto layer = pl->m_objectLayer;
+    if (!parent || !layer || parent == layer) return pos;
+    return layer->convertToNodeSpace(parent->convertToWorldSpace(pos));
+}
+
+TickSample GeodeBackend::sample() const {
+    TickSample s;
+    s.valid = true;
+    s.dual = pl->m_gameState.m_isDualMode;
+    s.time = pl->m_gameState.m_levelTime;
+    auto fill = [this](PlayerObject* p, PlayerSample& out) {
+        if (!p) return;
+        out.x = p->m_position.x;
+        out.y = p->m_position.y;
+        out.yv = p->m_yVelocity;
+        auto drawn = objectLayerPos(pl, p);
+        out.vx = drawn.x;
+        out.vy = drawn.y;
+    };
+    fill(pl->m_player1, s.p1);
+    if (s.dual) fill(pl->m_player2, s.p2);
+    return s;
+}
+
+bool GeodeBackend::isDead() const { return dead; }
+
+bool GeodeBackend::isComplete() const { return complete || pl->m_levelEndAnimationStarted; }
+
+void GeodeBackend::clearFlags() {
+    dead = false;
+    complete = false;
+}
+
+void GeodeBackend::sendInput(uint8_t button, bool player2, bool down) {
+    injecting = true;
+    pl->handleButton(down, static_cast<int>(button), !player2);
+    injecting = false;
+}
+
+void GeodeBackend::releaseAllInputs() {
+    if (pl->m_player1) pl->m_player1->releaseAllButtons();
+    if (pl->m_player2) pl->m_player2->releaseAllButtons();
+}
+
+// ------------------------------------------------------------------ controller
+
+ScanController& ScanController::get() {
+    static ScanController inst;
+    return inst;
+}
+
+std::string ScanController::levelKey(PlayLayer* pl) {
+    if (!pl || !pl->m_level) return "none";
+    int id = pl->m_level->m_levelID.value();
+    return levelKeyFor(id, std::string(pl->m_level->m_levelName));
+}
+
+void ScanController::loadResultsFor(PlayLayer* pl) {
+    resultsLevelKey = levelKey(pl);
+    results = loadResults(resultsLevelKey);
+}
+
+void ScanController::saveStats() {
+    m_stats = {};
+    auto pl = m_backend.pl;
+    if (!pl || !pl->m_level) return;
+    m_stats.valid = true;
+    m_stats.attempts = pl->m_level->m_attempts;
+    m_stats.jumps = pl->m_level->m_jumps;
+    m_stats.clicks = pl->m_level->m_clicks;
+    m_stats.attemptTime = pl->m_level->m_attemptTime;
+    m_stats.layerAttempts = pl->m_attempts;
+    m_stats.layerJumps = pl->m_jumps;
+}
+
+void ScanController::restoreStats() {
+    auto pl = m_backend.pl;
+    if (!m_stats.valid || !pl || !pl->m_level) return;
+    pl->m_level->m_attempts = m_stats.attempts;
+    pl->m_level->m_jumps = m_stats.jumps;
+    pl->m_level->m_clicks = m_stats.clicks;
+    pl->m_level->m_attemptTime = m_stats.attemptTime;
+    pl->m_attempts = m_stats.layerAttempts;
+    pl->m_jumps = m_stats.layerJumps;
+    m_stats.valid = false;
+}
+
+bool ScanController::start(PlayLayer* pl, ScanConfig const& cfg, std::string& err) {
+    if (m_scanning) { err = "A scan is already running."; return false; }
+    if (!pl) { err = "Open a level first."; return false; }
+    if (!macro) { err = "Load a macro first."; return false; }
+    if (pl->m_isPracticeMode) { err = "Turn off practice mode first (the scan has to start from the real level start)."; return false; }
+    if (pl->m_startPosObject) { err = "This attempt starts at a start position. Turn start positions off so the macro starts at 0%."; return false; }
+    if (pl->m_levelEndAnimationStarted || (pl->m_player1 && pl->m_player1->m_isDead) || pl->m_playerDied) {
+        err = "Wait until you've respawned, then try again.";
+        return false;
+    }
+    if (cfg.tps < 240 || cfg.tps > 100000) { err = "TPS must be at least 240 (GD 2.2 physics never runs slower than that)."; return false; }
+    if (cfg.fps < 1 || cfg.fps > 100000) { err = "FPS must be between 1 and 100000."; return false; }
+
+    m_cfg = cfg;
+    m_backend.dropCheckpoint();
+    m_backend = GeodeBackend{};
+    m_backend.pl = pl;
+    m_backend.engine = &m_engine;
+    m_backend.tps = cfg.tps;
+    saveStats();
+    m_engine.begin(*macro, cfg);
+    if (!m_engine.active()) { err = m_engine.error(); return false; }
+
+    // Save states only restore moved/toggled objects if the game has listed them, which it does when practice
+    // mode is turned on. Do that once (practice stays logically off while the bot ticks).
+    m_enteredPractice = false;
+    if (!cfg.exactOnly && pl->m_dynamicSaveObjects.empty() && pl->m_activeSaveObjects1.empty() && pl->m_activeSaveObjects2.empty()) {
+        m_backend.selfReset = true;
+        pl->togglePracticeMode(true);
+        m_backend.selfReset = false;
+        pl->m_isPracticeMode = false;
+        m_enteredPractice = true;
+    }
+    log::info("Frame Inspector: save-state object lists: dynamic {}, active {}+{}", pl->m_dynamicSaveObjects.size(),
+              pl->m_activeSaveObjects1.size(), pl->m_activeSaveObjects2.size());
+    m_tainted = pl;
+    m_fastScan = Mod::get()->getSettingValue<bool>("fast-scan");
+    m_scanning = true;
+    log::info("Frame Inspector: scanning {} ({} inputs) at {} TPS / {} FPS, max {} frames",
+              macro->name, macro->inputs.size(), cfg.tps, cfg.fps, cfg.maxFrames);
+    if (auto ov = FIOverlay::ensure(pl)) ov->updateScanStatus();
+    return true;
+}
+
+void ScanController::endScan(bool resetToStart) {
+    m_scanning = false;
+    auto pl = m_backend.pl;
+    m_backend.dropCheckpoint();
+    if (pl && resetToStart) {
+        m_backend.selfReset = true;
+        if (m_enteredPractice) {
+            pl->m_isPracticeMode = true;
+            pl->togglePracticeMode(false);
+        }
+        pl->m_isPracticeMode = false;
+        pl->resetLevelFromStart();
+        pl->m_levelEndAnimationStarted = false;
+        m_backend.selfReset = false;
+        m_tainted = nullptr;  // a clean attempt from the real start: nothing from the bot is left
+    }
+    m_enteredPractice = false;
+    restoreStats();  // after the reset, so it doesn't add an attempt
+}
+
+void ScanController::stop(bool userCancelled) {
+    if (!m_scanning) return;
+    m_engine.cancel();
+    endScan(true);
+    if (auto pl = m_backend.pl)
+        if (auto ov = FIOverlay::find(pl)) ov->updateScanStatus();
+    if (userCancelled) Notification::create("Frame Inspector: scan stopped", NotificationIcon::Info)->show();
+    else Notification::create("Frame Inspector: scan stopped (the level was restarted)", NotificationIcon::Warning)->show();
+}
+
+void ScanController::onLevelReset(PlayLayer* pl) {
+    if (m_backend.selfReset) return;
+    if (m_scanning && m_backend.pl == pl) {
+        // something other than the bot restarted the level mid-scan: the run would be garbage, so stop
+        log::warn("Frame Inspector: level was reset during a scan, stopping");
+        geode::queueInMainThread([] { ScanController::get().stop(false); });
+        return;
+    }
+    if (m_tainted == pl) m_tainted = nullptr;  // you restarted: fresh attempt
+}
+
+void ScanController::forget(PlayLayer* pl) {
+    if (m_backend.pl != pl) return;
+    if (m_scanning) {
+        m_engine.cancel();
+        endScan(false);  // the level is closing; don't touch it
+    }
+    m_backend.pl = nullptr;
+}
+
+void ScanController::onProcessCommands(GJBaseGameLayer* layer, int64_t progress) {
+    if (!inTick() || static_cast<GJBaseGameLayer*>(m_backend.pl) != layer) return;
+    m_engine.applyInputs(m_backend, progress);
+}
+
+void ScanController::runFrame(PlayLayer* pl, std::function<void(float)> tick) {
+    if (!m_scanning) return;
+    if (pl != m_backend.pl) return;
+    m_backend.tickFn = std::move(tick);
+
+    double budgetMs = Mod::get()->getSettingValue<double>("scan-budget-ms");
+    if (!(budgetMs > 0)) budgetMs = 14;
+    auto t0 = std::chrono::steady_clock::now();
+    while (m_engine.active()) {
+        m_engine.pump(m_backend);
+        auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms >= budgetMs) break;
+    }
+    m_backend.tickFn = nullptr;
+
+    // keep the scan quiet: every restart would otherwise restart the song and replay orb sounds
+    if (auto fmod = FMODAudioEngine::get()) {
+        fmod->stopAllMusic(true);
+        fmod->stopAllEffects();
+    }
+
+    if (!m_engine.active()) finish();
+    else if (auto ov = FIOverlay::find(pl)) ov->updateScanStatus();
+}
+
+void ScanController::finish() {
+    auto pl = m_backend.pl;
+    endScan(true);
+
+    if (m_engine.phase() == Engine::Phase::Done) {
+        auto const& res = m_engine.result();
+        LevelResults r;
+        r.levelKey = levelKey(pl);
+        r.levelName = pl && pl->m_level ? std::string(pl->m_level->m_levelName) : "";
+        r.macroName = macro ? macro->name : "";
+        r.tps = res.tps;
+        r.fps = res.fps;
+        r.maxTicks = res.maxTicks;
+        r.offset = res.offset;
+        r.endDetected = res.endDetected;
+        r.version = 2;
+        r.events = res.events;
+        std::string err;
+        if (!saveResults(r, err)) log::warn("Frame Inspector: couldn't save results: {}", err);
+        results = r;
+        resultsLevelKey = r.levelKey;
+
+        int sub = 0;
+        for (auto const& e : r.events) if (e.status == EventStatus::Ok && r.framesOf(e) < 1.0) sub++;
+        auto msg = fmt::format("Scanned {} inputs ({} under 1 frame)", r.events.size(), sub);
+        if (res.unreliable > 0) msg += fmt::format(", {} unclear", res.unreliable);
+        Notification::create(msg, NotificationIcon::Success, 4.f)->show();
+        log::info("Frame Inspector: done. offset {:+}, {} ticks simulated, {} restores, {} exact inputs, {} unclear",
+                  res.offset, m_engine.ticksSimulated(), m_engine.restores(), res.exactEvents, res.unreliable);
+    } else if (m_engine.phase() == Engine::Phase::Failed) {
+        FLAlertLayer::create("Frame Inspector", m_engine.error(), "OK")->show();
+    }
+
+    if (pl) {
+        if (auto ov = FIOverlay::ensure(pl)) {
+            ov->rebuild();
+            ov->updateScanStatus();
+        }
+        // pause so you can look at the results before playing
+        geode::queueInMainThread([pl] {
+            if (PlayLayer::get() == pl && !pl->m_isPaused) pl->pauseGame(false);
+        });
+    }
+}
+
+} // namespace fi
+
+#pragma once
+// Connects the pure scan Engine to the real game (PlayLayer) and owns the global mod state.
+#include <Geode/Geode.hpp>
+
+#include <chrono>
+#include <functional>
+#include <optional>
+
+#include "Results.hpp"
+#include "core/Engine.hpp"
+#include "core/Macro.hpp"
+
+namespace fi {
+
+// where a player is drawn, in PlayLayer::m_objectLayer space
+cocos2d::CCPoint objectLayerPos(PlayLayer* pl, PlayerObject* p);
+
+class GeodeBackend final : public Backend {
+public:
+    PlayLayer* pl = nullptr;
+    Engine* engine = nullptr;
+    double tps = 240;
+    std::function<void(float)> tickFn;  // runs the ORIGINAL GJBaseGameLayer::update for one tick
+    bool dead = false;
+    bool complete = false;
+    bool inTick = false;
+    bool injecting = false;
+    bool selfReset = false;   // the bot itself is restarting/loading (not you)
+
+    void restartFromStart() override;
+    bool makeCheckpoint() override;
+    bool restoreCheckpoint() override;
+    int64_t progress() const override;
+    void stepTick() override;
+    TickSample sample() const override;
+    bool isDead() const override;
+    bool isComplete() const override;
+    void clearFlags() override;
+    void sendInput(uint8_t button, bool player2, bool down) override;
+    void releaseAllInputs() override;
+
+    void dropCheckpoint();
+
+private:
+    cocos2d::CCObject* m_cp = nullptr;  // CheckpointObject, retained
+};
+
+class ScanController {
+public:
+    static ScanController& get();
+
+    // macro picked in the popup
+    std::optional<Macro> macro;
+    std::string macroPath;
+
+    // results for the level currently open
+    std::optional<LevelResults> results;
+    std::string resultsLevelKey;
+
+    bool start(PlayLayer* pl, ScanConfig const& cfg, std::string& err);
+    void stop(bool userCancelled);
+    void forget(PlayLayer* pl);  // the level is being closed
+
+    bool scanning() const { return m_scanning; }
+    bool inTick() const { return m_scanning && m_backend.inTick; }
+    bool injecting() const { return m_backend.injecting; }
+    double tps() const { return m_cfg.tps; }
+    bool fastScan() const { return m_fastScan; }
+    PlayLayer* layer() const { return m_backend.pl; }
+
+    void runFrame(PlayLayer* pl, std::function<void(float)> tick);
+    void onProcessCommands(GJBaseGameLayer* layer, int64_t progress);
+    void markDead() { m_backend.dead = true; }
+    void markComplete() { m_backend.complete = true; }
+
+    // the level is in a state the bot put it in (until a clean restart): no completions allowed
+    bool tainted(PlayLayer* pl) const { return pl && m_tainted == pl; }
+    // called from the resetLevel hook
+    void onLevelReset(PlayLayer* pl);
+    bool selfResetting() const { return m_backend.selfReset; }
+
+    double fraction() const { return m_engine.fraction(); }
+    std::string statusText() const { return m_engine.statusText(); }
+
+    // load (or clear) the saved results for this level
+    void loadResultsFor(PlayLayer* pl);
+    static std::string levelKey(PlayLayer* pl);
+
+private:
+    void finish();
+    void endScan(bool resetToStart);
+    void saveStats();
+    void restoreStats();
+
+    bool m_scanning = false;
+    bool m_fastScan = true;
+    PlayLayer* m_tainted = nullptr;
+    bool m_enteredPractice = false;
+    ScanConfig m_cfg;
+    Engine m_engine;
+    GeodeBackend m_backend;
+
+    struct Stats {
+        bool valid = false;
+        geode::SeedValueRSV attempts, jumps, clicks, attemptTime;
+        int layerAttempts = 0;
+        int layerJumps = 0;
+    } m_stats;
+};
+
+} // namespace fi
+
+#include "Engine.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+namespace fi {
+
+namespace {
+constexpr int64_t kInf = std::numeric_limits<int64_t>::max() / 4;
+
+int buttonSlot(uint8_t b) { return b <= 3 ? b : 1; }
+} // namespace
+
+// ------------------------------------------------------------------ setup
+
+void Engine::begin(Macro const& macro, ScanConfig const& cfg) {
+    m_macro = macro;
+    m_cfg = cfg;
+    if (!(m_cfg.tps > 0)) m_cfg.tps = 240;
+    if (!(m_cfg.fps > 0)) m_cfg.fps = 60;
+    if (!(m_cfg.maxFrames > 0)) m_cfg.maxFrames = 16;
+    if (m_cfg.offsets.empty()) m_cfg.offsets = {0};
+    m_maxTicks = std::max(1, static_cast<int>(std::ceil(m_cfg.maxFrames * m_cfg.tps / m_cfg.fps - 1e-9)));
+
+    m_phase = m_macro.inputs.empty() ? Phase::Failed : Phase::Reference;
+    m_error = m_macro.inputs.empty() ? "The macro has no inputs" : "";
+    m_offsetTry = 0;
+    m_offset = 0;
+    m_ref.clear();
+    m_events.clear();
+    m_ev = 0;
+    m_step = Step::Prepare;
+    m_haveCp = false;
+    m_run = {};
+    m_result = {};
+    m_ticks = 0;
+    m_restores = 0;
+    m_consecutiveCpFailures = 0;
+    m_refFailInfo.clear();
+    m_lastInputFrame = m_macro.inputs.empty() ? 0 : m_macro.inputs.back().frame;
+}
+
+void Engine::cancel() {
+    m_run.active = false;
+    if (active()) m_phase = Phase::Idle;
+}
+
+void Engine::buildBase(int offset) {
+    m_base.clear();
+    m_base.reserve(m_macro.inputs.size());
+    for (auto in : m_macro.inputs) {
+        in.frame = std::max<int64_t>(0, in.frame + offset);
+        m_base.push_back(in);
+    }
+    std::stable_sort(m_base.begin(), m_base.end(), [](Input const& a, Input const& b) { return a.frame < b.frame; });
+}
+
+void Engine::heldBefore(std::vector<Input> const& list, int64_t boundary, bool held[2][4]) const {
+    for (int p = 0; p < 2; p++) for (int k = 0; k < 4; k++) held[p][k] = false;
+    for (auto const& in : list) {
+        if (in.frame >= boundary) break;
+        held[in.player2 ? 1 : 0][buttonSlot(in.button)] = in.down;
+    }
+}
+
+bool Engine::anyHeldBefore(int64_t boundary) const {
+    bool held[2][4];
+    heldBefore(m_base, boundary, held);
+    for (int p = 0; p < 2; p++) for (int k = 1; k < 4; k++) if (held[p][k]) return true;
+    return false;
+}
+
+void Engine::buildEvents() {
+    m_events.clear();
+    int64_t lastUseful = m_endProgress - 1;
+    for (size_t i = 0; i < m_base.size(); i++) {
+        auto const& in = m_base[i];
+        if (in.frame >= lastUseful) continue;
+        if (!m_cfg.includeReleases && !in.down) continue;
+
+        Ev e;
+        e.inputIndex = i;
+        e.t = in.frame;
+
+        // neighbours with the same player + button: the input may not jump over them
+        int64_t prevSame = -1, nextSame = -1, nextPlayer = -1;
+        for (size_t j = i; j-- > 0;) {
+            if (m_base[j].player2 == in.player2 && m_base[j].button == in.button) { prevSame = m_base[j].frame; break; }
+        }
+        for (size_t j = i + 1; j < m_base.size(); j++) {
+            auto const& o = m_base[j];
+            if (o.player2 != in.player2) continue;
+            if (nextPlayer < 0 && o.frame > in.frame) nextPlayer = o.frame;
+            if (nextSame < 0 && o.button == in.button) nextSame = o.frame;
+            if (nextSame >= 0 && nextPlayer >= 0) break;
+        }
+
+        e.lo = -(m_maxTicks - 1);
+        if (prevSame >= 0) {
+            int lim = static_cast<int>(std::max<int64_t>(prevSame + 1 - e.t, -1000000));
+            if (lim > e.lo) { e.lo = lim; e.loLimitedByNeighbour = true; }
+        }
+        if (e.t + e.lo < 0) { e.lo = static_cast<int>(-e.t); e.loLimitedByNeighbour = true; }
+
+        e.hi = m_maxTicks - 1;
+        int64_t hiLimit = (nextSame >= 0 ? nextSame - 1 : kInf);
+        hiLimit = std::min<int64_t>(hiLimit, m_endProgress - 2);
+        if (hiLimit - e.t < e.hi) { e.hi = static_cast<int>(std::max<int64_t>(hiLimit - e.t, 0)); e.hiLimitedByNeighbour = true; }
+
+        e.lo = std::min(e.lo, 0);
+        e.hi = std::max(e.hi, 0);
+        e.nextSamePlayer = nextPlayer >= 0 ? nextPlayer : m_endProgress;
+        m_events.push_back(e);
+    }
+}
+
+// ------------------------------------------------------------------ input feeding
+
+void Engine::positionCursor(int64_t boundary) {
+    m_lastProgress = boundary;
+    m_cursor = static_cast<size_t>(std::lower_bound(m_active.begin(), m_active.end(), boundary,
+        [](Input const& a, int64_t f) { return a.frame < f; }) - m_active.begin());
+}
+
+void Engine::applyInputs(Backend& b, int64_t progress) {
+    if (!active() || !m_run.active) return;
+    if (progress < m_lastProgress) return;
+    m_lastProgress = progress;
+    while (m_cursor < m_active.size() && m_active[m_cursor].frame < progress) {
+        auto const& in = m_active[m_cursor++];
+        b.sendInput(in.button, in.player2, in.down);
+    }
+}
+
+// ------------------------------------------------------------------ runs
+
+bool Engine::matchesRef(int64_t progress, TickSample const& s) const {
+    if (progress < 0 || progress >= static_cast<int64_t>(m_ref.size())) return true;
+    auto const& r = m_ref[static_cast<size_t>(progress)];
+    if (!r.valid) return true;
+    if (r.p1.x != s.p1.x || r.p1.y != s.p1.y || r.p1.yv != s.p1.yv) return false;
+    if (r.dual != s.dual) return false;
+    if (r.dual && (r.p2.x != s.p2.x || r.p2.y != s.p2.y || r.p2.yv != s.p2.yv)) return false;
+    return true;
+}
+
+bool Engine::restoreFor(Backend& b, bool fromStart) {
+    b.clearFlags();
+    if (fromStart) {
+        b.restartFromStart();
+        m_restores++;
+        b.clearFlags();
+        positionCursor(0);
+        return true;
+    }
+    if (!m_haveCp) return false;
+    if (!b.restoreCheckpoint()) return false;
+    m_restores++;
+    b.clearFlags();
+    if (b.progress() != m_cpProgress) return false;
+    positionCursor(m_cpBoundary);
+    // buttons that should be held at this moment get pressed again
+    bool held[2][4];
+    heldBefore(m_active, m_cpBoundary, held);
+    b.releaseAllInputs();
+    for (int p = 0; p < 2; p++)
+        for (int k = 1; k < 4; k++)
+            if (held[p][k]) b.sendInput(static_cast<uint8_t>(k), p == 1, true);
+    return true;
+}
+
+void Engine::startReference(Backend& b) {
+    if (m_offsetTry >= m_cfg.offsets.size()) {
+        m_phase = Phase::Failed;
+        m_error = "The macro doesn't beat this level when replayed here. " + m_refFailInfo +
+                  " Check the TPS matches the macro and that it was recorded on this exact level (and with no practice deaths).";
+        return;
+    }
+    m_offset = m_cfg.offsets[m_offsetTry];
+    buildBase(m_offset);
+    m_active = m_base;
+    m_ref.clear();
+    m_ref.reserve(static_cast<size_t>(std::max<int64_t>(0, m_lastInputFrame + 4 * static_cast<int64_t>(m_cfg.tps))));
+    restoreFor(b, true);
+    m_run = {};
+    m_run.active = true;
+    m_run.kind = RunKind::Reference;
+    m_run.record = true;
+    m_run.fromStart = true;
+    m_run.endProgress = kInf;
+    m_run.maxTicks = m_lastInputFrame + m_offset + static_cast<int64_t>(60 * m_cfg.tps) + 10;
+    int64_t p0 = b.progress();
+    if (p0 >= 0) {
+        if (static_cast<int64_t>(m_ref.size()) <= p0) m_ref.resize(static_cast<size_t>(p0 + 1));
+        m_ref[static_cast<size_t>(p0)] = b.sample();
+        m_ref[static_cast<size_t>(p0)].valid = true;
+    }
+}
+
+void Engine::startAdvance(Backend& b, bool fromStart) {
+    auto& e = m_events[m_ev];
+    m_active = m_base;
+    m_advanceFromStart = fromStart;
+    if (!restoreFor(b, fromStart)) {
+        m_advanceFromStart = true;
+        restoreFor(b, true);
+    }
+    m_run = {};
+    m_run.active = true;
+    m_run.kind = RunKind::Advance;
+    m_run.compare = true;
+    m_run.fromStart = m_advanceFromStart;
+    m_run.targetBoundary = e.boundary;
+    m_run.endProgress = kInf;
+    m_run.maxTicks = std::max<int64_t>(1, e.boundary - b.progress()) + static_cast<int64_t>(2 * m_cfg.tps) + 10;
+    if (m_lastProgress >= e.boundary) { finishRun(b, Outcome::Reached); return; }
+    if (!matchesRef(b.progress(), b.sample())) finishRun(b, Outcome::Mismatch);
+}
+
+int64_t Engine::testEnd(int shift) const {
+    auto const& e = m_events[m_ev];
+    int64_t base = std::min<int64_t>(m_endProgress, e.nextSamePlayer + 1 + m_cfg.extraTicks);
+    return std::max<int64_t>(base, e.t + shift + 2);
+}
+
+void Engine::startTest(Backend& b, int shift, bool compare) {
+    auto& e = m_events[m_ev];
+    m_active = m_base;
+    m_active[e.inputIndex].frame = e.t + shift;
+    if (shift != 0)
+        std::stable_sort(m_active.begin(), m_active.end(), [](Input const& a, Input const& c) { return a.frame < c.frame; });
+
+    bool fromStart = m_exact;
+    bool ok = restoreFor(b, fromStart);
+    // a save-state load must land exactly on the reference run, every time
+    if (ok && !fromStart && !matchesRef(b.progress(), b.sample())) ok = false;
+    if (!ok) {
+        // save state unusable: measure this input the slow, exact way
+        m_exact = true;
+        m_consecutiveCpFailures++;
+        restoreFor(b, true);
+    }
+    m_run = {};
+    m_run.active = true;
+    m_run.kind = RunKind::Test;
+    m_run.compare = compare;
+    m_run.compareUntil = e.t + std::min(0, shift);
+    m_run.fromStart = m_exact;
+    m_run.shift = shift;
+    m_run.endProgress = testEnd(shift);
+    m_run.maxTicks = std::max<int64_t>(1, m_run.endProgress - b.progress()) + 10;
+    if (compare && !matchesRef(b.progress(), b.sample())) finishRun(b, Outcome::Mismatch);
+}
+
+void Engine::pump(Backend& b) {
+    if (!active()) return;
+    if (!m_run.active) {
+        if (m_phase == Phase::Reference) startReference(b);
+        else scheduleEvent(b);
+        return;
+    }
+
+    b.stepTick();
+    m_ticks++;
+    m_run.ticks++;
+    int64_t p = b.progress();
+    TickSample s = b.sample();
+    s.valid = true;
+
+    if (m_run.record && p >= 0) {
+        if (static_cast<int64_t>(m_ref.size()) <= p) m_ref.resize(static_cast<size_t>(p + 1));
+        m_ref[static_cast<size_t>(p)] = s;
+    }
+    if (b.isDead()) return finishRun(b, Outcome::Dead);
+    if ((m_run.compare || p <= m_run.compareUntil) && !matchesRef(p, s)) return finishRun(b, Outcome::Mismatch);
+    if (b.isComplete()) {
+        // finishing clearly earlier than the reference run did means the game state is off: don't trust it
+        if (m_run.kind != RunKind::Reference && p + static_cast<int64_t>(m_cfg.tps) < m_endProgress)
+            return finishRun(b, Outcome::Mismatch);
+        return finishRun(b, Outcome::Complete);
+    }
+    if (m_run.kind == RunKind::Advance && m_lastProgress >= m_run.targetBoundary) return finishRun(b, Outcome::Reached);
+    if (m_run.kind == RunKind::Test && p >= m_run.endProgress) return finishRun(b, Outcome::Survived);
+    if (m_run.ticks >= m_run.maxTicks) return finishRun(b, Outcome::Timeout);
+}
+
+void Engine::finishRun(Backend& b, Outcome o) {
+    m_run.active = false;
+    if (m_run.kind != RunKind::Reference) {
+        onEventRun(b, o);
+        return;
+    }
+
+    int64_t p = b.progress();
+    if (o == Outcome::Dead) {
+        char buf[160];
+        double pct = m_lastInputFrame > 0 ? 100.0 * static_cast<double>(p) / static_cast<double>(m_lastInputFrame + m_offset) : 0;
+        std::snprintf(buf, sizeof(buf), "(Best try: offset %+d died at tick %lld, about %.0f%% through the macro.)",
+                      m_offset, static_cast<long long>(p), pct);
+        if (m_refFailInfo.empty() || m_offset == 0) m_refFailInfo = buf;
+        m_offsetTry++;
+        return;  // next pump tries the next offset
+    }
+    if (o == Outcome::Complete) {
+        m_endProgress = p;
+        m_endDetected = true;
+    } else {
+        // never saw the level end; the macro finished and the player is still alive
+        m_endProgress = std::min<int64_t>(p, m_lastInputFrame + m_offset + static_cast<int64_t>(2 * m_cfg.tps));
+        m_endDetected = false;
+    }
+    buildEvents();
+    m_phase = Phase::Events;
+    m_ev = 0;
+    m_step = Step::Prepare;
+    m_haveCp = false;
+}
+
+// ------------------------------------------------------------------ per-input search
+
+void Engine::scheduleEvent(Backend& b) {
+    if (m_ev >= m_events.size()) {
+        m_result.tps = m_cfg.tps;
+        m_result.fps = m_cfg.fps;
+        m_result.maxTicks = m_maxTicks;
+        m_result.offset = m_offset;
+        m_result.endProgress = m_endProgress;
+        m_result.endDetected = m_endDetected;
+        m_result.unreliable = 0;
+        m_result.exactEvents = 0;
+        for (auto const& r : m_result.events) {
+            if (r.status != EventStatus::Ok) m_result.unreliable++;
+            if (r.exact) m_result.exactEvents++;
+        }
+        m_phase = Phase::Done;
+        return;
+    }
+    auto& e = m_events[m_ev];
+    switch (m_step) {
+        case Step::Prepare: {
+            int64_t target = e.t + e.lo;
+            e.boundary = target;
+            if (target <= 1) {
+                e.boundary = 0;
+            } else {
+                for (int64_t bd = target; bd >= std::max<int64_t>(2, target - m_cfg.heldLookback); bd--) {
+                    if (!anyHeldBefore(bd)) { e.boundary = bd; break; }
+                }
+            }
+            m_right = m_left = 0;
+            m_exact = m_cfg.exactOnly || e.boundary <= 1 || m_consecutiveCpFailures >= 8;
+            if (m_exact || (m_haveCp && m_cpBoundary == e.boundary)) {
+                m_step = Step::Validate;
+                startTest(b, 0, true);
+                return;
+            }
+            m_step = Step::Advance;
+            startAdvance(b, !(m_haveCp && m_cpBoundary < e.boundary));
+            return;
+        }
+        case Step::Advance:
+            startAdvance(b, true);  // only reached when a save-state advance failed: redo it from the start
+            return;
+        case Step::Validate:
+            startTest(b, 0, true);
+            return;
+        case Step::Right:
+            startTest(b, m_probe, false);
+            return;
+        case Step::Left:
+            startTest(b, -m_probe, false);
+            return;
+        case Step::Finish: {
+            EventResult r;
+            auto const& in = m_base[e.inputIndex];
+            r.frame = in.frame;
+            r.button = in.button;
+            r.player2 = in.player2;
+            r.down = in.down;
+            r.left = -m_left;
+            r.right = m_right;
+            r.windowTicks = m_right + m_left + 1;
+            r.capped = r.windowTicks >= m_maxTicks;
+            r.limited = (m_right == e.hi && e.hiLimitedByNeighbour) || (m_left == -e.lo && e.loLimitedByNeighbour);
+            r.exact = m_exact;
+            int64_t at = std::min<int64_t>(e.t + 1, static_cast<int64_t>(m_ref.size()) - 1);
+            if (at >= 0 && m_ref[static_cast<size_t>(at)].valid) {
+                auto const& smp = m_ref[static_cast<size_t>(at)];
+                r.x = in.player2 && smp.dual ? smp.p2.vx : smp.p1.vx;
+                r.y = in.player2 && smp.dual ? smp.p2.vy : smp.p1.vy;
+                r.px = in.player2 && smp.dual ? smp.p2.x : smp.p1.x;
+                r.time = smp.time;
+            }
+            m_result.events.push_back(r);
+            m_ev++;
+            m_step = Step::Prepare;
+            return;
+        }
+    }
+}
+
+void Engine::finishEvent(EventStatus st) {
+    auto const& e = m_events[m_ev];
+    auto const& in = m_base[e.inputIndex];
+    EventResult r;
+    r.frame = in.frame;
+    r.button = in.button;
+    r.player2 = in.player2;
+    r.down = in.down;
+    r.status = st;
+    r.exact = m_exact;
+    int64_t at = std::min<int64_t>(e.t + 1, static_cast<int64_t>(m_ref.size()) - 1);
+    if (at >= 0 && m_ref[static_cast<size_t>(at)].valid) {
+        auto const& smp = m_ref[static_cast<size_t>(at)];
+        r.x = in.player2 && smp.dual ? smp.p2.vx : smp.p1.vx;
+        r.y = in.player2 && smp.dual ? smp.p2.vy : smp.p1.vy;
+        r.px = in.player2 && smp.dual ? smp.p2.x : smp.p1.x;
+        r.time = smp.time;
+    }
+    m_result.events.push_back(r);
+    m_ev++;
+    m_step = Step::Prepare;
+}
+
+void Engine::onEventRun(Backend& b, Outcome o) {
+    auto& e = m_events[m_ev];
+    bool alive = o == Outcome::Survived || o == Outcome::Complete;
+
+    auto setupDirection = [&](int dir) {
+        m_dir = dir;
+        m_cap = dir > 0 ? e.hi : std::min(-e.lo, (m_maxTicks - 1) - m_right);
+        m_lastGood = 0;
+        m_firstBad = -1;
+        m_stepSize = 1;
+        m_probe = 1;
+        m_step = dir > 0 ? Step::Right : Step::Left;
+    };
+    auto finishDirection = [&]() {
+        if (m_dir > 0) {
+            m_right = m_lastGood;
+            setupDirection(-1);
+            if (m_cap <= 0) { m_left = 0; m_step = Step::Finish; }
+        } else {
+            m_left = m_lastGood;
+            m_step = Step::Finish;
+        }
+    };
+
+    switch (m_step) {
+        case Step::Advance: {
+            if (o == Outcome::Reached && m_lastProgress == e.boundary && b.makeCheckpoint()) {
+                m_haveCp = true;
+                m_cpBoundary = m_lastProgress;
+                m_cpProgress = b.progress();
+                m_step = Step::Validate;
+                return;
+            }
+            if (o == Outcome::Reached) {  // couldn't save a state here
+                m_haveCp = false;
+                m_exact = true;
+                m_step = Step::Validate;
+                return;
+            }
+            if (!m_advanceFromStart) {     // drifted after a save-state load: redo from the start
+                m_haveCp = false;
+                m_step = Step::Advance;
+                return;
+            }
+            // even a clean replay from the start doesn't match: the level isn't deterministic here
+            m_haveCp = false;
+            m_exact = true;
+            m_step = Step::Validate;
+            return;
+        }
+        case Step::Validate: {
+            if (alive) {
+                if (!m_exact) m_consecutiveCpFailures = 0;
+                setupDirection(+1);
+                if (m_cap <= 0) finishDirection();
+                return;
+            }
+            if (!m_exact) {
+                m_exact = true;
+                m_consecutiveCpFailures++;
+                m_step = Step::Validate;
+                return;
+            }
+            finishEvent(EventStatus::Unreliable);
+            return;
+        }
+        case Step::Right:
+        case Step::Left: {
+            if (o == Outcome::Mismatch) {
+                // the replay drifted from the reference before this input was even moved
+                if (!m_exact) {
+                    m_exact = true;              // redo the same probe with a clean replay from the start
+                    m_consecutiveCpFailures++;
+                    return;
+                }
+                finishEvent(EventStatus::Unreliable);
+                return;
+            }
+            if (alive) m_lastGood = m_probe;
+            else m_firstBad = m_probe;
+            if (m_firstBad < 0) {
+                if (m_lastGood >= m_cap) { finishDirection(); return; }
+                m_stepSize *= 2;
+                m_probe = std::min(m_cap, m_lastGood + m_stepSize);
+                return;
+            }
+            if (m_firstBad - m_lastGood <= 1) { finishDirection(); return; }
+            m_probe = (m_lastGood + m_firstBad) / 2;
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+// ------------------------------------------------------------------ status
+
+double Engine::fraction() const {
+    switch (m_phase) {
+        case Phase::Reference: {
+            double denom = static_cast<double>(std::max<int64_t>(1, m_lastInputFrame));
+            return 0.05 * std::min(1.0, static_cast<double>(m_run.ticks) / denom);
+        }
+        case Phase::Events:
+            return 0.05 + 0.95 * (m_events.empty() ? 1.0 : static_cast<double>(m_ev) / static_cast<double>(m_events.size()));
+        case Phase::Done: return 1.0;
+        default: return 0.0;
+    }
+}
+
+std::string Engine::statusText() const {
+    char buf[200];
+    switch (m_phase) {
+        case Phase::Reference:
+            std::snprintf(buf, sizeof(buf), "Checking the macro beats the level (offset %+d)...", m_offset);
+            return buf;
+        case Phase::Events: {
+            char const* what = "";
+            switch (m_step) {
+                case Step::Advance: what = "making save state"; break;
+                case Step::Validate: what = m_exact ? "verifying (exact)" : "verifying"; break;
+                case Step::Right: what = "testing later"; break;
+                case Step::Left: what = "testing earlier"; break;
+                default: what = "..."; break;
+            }
+            std::snprintf(buf, sizeof(buf), "Input %zu / %zu  (%s)", std::min(m_ev + 1, m_events.size()), m_events.size(), what);
+            return buf;
+        }
+        case Phase::Done: return "Done";
+        case Phase::Failed: return m_error;
+        default: return "";
+    }
+}
+
+} // namespace fi
+
+#pragma once
+// The frame-window scanner. Pure C++ (no Geode headers): the game is reached through the Backend interface,
+// so the whole search can be tested on a PC against a fake game.
+//
+// How a scan works
+//   1. Reference run: replay the macro from the start (trying frame offsets 0, +1, -1, +2, -2 because bots
+//      number their frames differently) until the level is beaten. Every tick's player position/velocity is
+//      stored so later runs can be checked against it.
+//   2. For every input (press and release) in order:
+//        - get a save state shortly before it (game checkpoint; verified against the reference run),
+//        - check that replaying from the save state reproduces the reference exactly (if not, this input is
+//          tested with full replays from the level start instead - slower but always exact),
+//        - move ONLY that input later/earlier by N ticks (all other inputs keep their timing) and see if the
+//          player is still alive when the next input of that player happens. Galloping + binary search finds
+//          the last surviving shift on each side.
+//      window (ticks) = rightmost alive shift - leftmost alive shift + 1, capped at the chosen maximum.
+//   3. frames = ticks * FPS / TPS (so 1 tick at 240 TPS / 60 FPS = 0.25 frames).
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "Macro.hpp"
+
+namespace fi {
+
+struct PlayerSample {
+    float x = 0, y = 0;   // physics position
+    double yv = 0;        // y velocity
+    float vx = 0, vy = 0; // node position (where a marker should be drawn)
+};
+
+struct TickSample {
+    PlayerSample p1, p2;
+    double time = 0;      // level time in seconds (used to recognise your clicks later)
+    bool dual = false;
+    bool valid = false;
+};
+
+class Backend {
+public:
+    virtual ~Backend() = default;
+    virtual void restartFromStart() = 0;        // back to the level start (progress 0)
+    virtual bool makeCheckpoint() = 0;          // save the current state (replaces any previous one)
+    virtual bool restoreCheckpoint() = 0;       // load it back; false if impossible
+    virtual int64_t progress() const = 0;       // game tick counter
+    virtual void stepTick() = 0;                // run exactly one physics tick (calls Engine::applyInputs inside)
+    virtual TickSample sample() const = 0;
+    virtual bool isDead() const = 0;
+    virtual bool isComplete() const = 0;
+    virtual void clearFlags() = 0;              // clear dead/complete flags
+    virtual void sendInput(uint8_t button, bool player2, bool down) = 0;
+    virtual void releaseAllInputs() = 0;
+};
+
+struct ScanConfig {
+    double tps = 240;
+    double fps = 60;
+    double maxFrames = 16;           // biggest window worth measuring; bigger shows as "16+"
+    bool exactOnly = false;          // never use save states (slow, but immune to checkpoint bugs)
+    bool includeReleases = true;
+    int extraTicks = 0;              // must also survive this many ticks after the next input
+    int heldLookback = 480;          // look this far back for a save point where no button is held
+    std::vector<int> offsets = {0, 1, -1, 2, -2};
+};
+
+enum class EventStatus : uint8_t { Ok = 0, Unreliable = 1 };
+
+struct EventResult {
+    int64_t frame = 0;          // tick of the input (macro frame + detected offset)
+    uint8_t button = 1;
+    bool player2 = false;
+    bool down = true;
+    float x = 0, y = 0;         // where the player was drawn when the input happened (marker spot)
+    float px = 0;               // physics x at that moment
+    double time = -1;           // level time (s) at that moment, -1 = unknown
+    int left = 0;               // furthest earlier shift (<= 0) that still survives
+    int right = 0;              // furthest later shift (>= 0) that still survives
+    int windowTicks = 0;        // right - left + 1
+    bool capped = false;        // reached the max window: shown as "N+"
+    bool limited = false;       // couldn't move further without passing a neighbouring input of the same button
+    bool exact = false;         // measured with full replays from the start
+    EventStatus status = EventStatus::Ok;
+};
+
+struct ScanResult {
+    std::vector<EventResult> events;
+    double tps = 240, fps = 60;
+    int maxTicks = 64;
+    int offset = 0;
+    int64_t endProgress = 0;
+    bool endDetected = true;
+    int unreliable = 0;
+    int exactEvents = 0;
+};
+
+class Engine {
+public:
+    enum class Phase { Idle, Reference, Events, Done, Failed };
+
+    void begin(Macro const& macro, ScanConfig const& cfg);
+    void cancel();
+
+    bool active() const { return m_phase == Phase::Reference || m_phase == Phase::Events; }
+    Phase phase() const { return m_phase; }
+    std::string const& error() const { return m_error; }
+    ScanResult const& result() const { return m_result; }
+
+    // Advance the scan by one step (one restore or one tick). Call repeatedly within a time budget.
+    void pump(Backend& b);
+    // Called by the backend from inside stepTick (GD: right after processCommands) with the current tick.
+    void applyInputs(Backend& b, int64_t progress);
+
+    // Status for the UI
+    double fraction() const;
+    std::string statusText() const;
+    uint64_t ticksSimulated() const { return m_ticks; }
+    uint64_t restores() const { return m_restores; }
+
+private:
+    enum class RunKind { Reference, Advance, Test };
+    enum class Outcome { Survived, Complete, Dead, Mismatch, Reached, Timeout, RestoreFailed };
+    enum class Step { Prepare, Advance, Validate, Right, Left, Finish };
+
+    struct Run {
+        bool active = false;
+        RunKind kind = RunKind::Test;
+        bool compare = false;
+        bool record = false;
+        bool fromStart = true;
+        int64_t endProgress = 0;     // stop (survived) when progress >= this
+        int64_t targetBoundary = 0;  // Advance: stop when inputs below this tick are applied
+        int64_t maxTicks = 0;
+        int64_t compareUntil = -1;   // also check against the reference up to this progress (before the shift kicks in)
+        int64_t ticks = 0;
+        int shift = 0;
+    };
+
+    struct Ev {
+        size_t inputIndex = 0;       // index in m_base
+        int64_t t = 0;
+        int lo = 0, hi = 0;          // allowed shift range (clamped by neighbours of the same button + cap)
+        bool loLimitedByNeighbour = false, hiLimitedByNeighbour = false;
+        int64_t nextSamePlayer = 0;  // frame of next input of the same player (or end)
+        int64_t boundary = 0;        // save state boundary used for this event
+    };
+
+    // setup helpers
+    void buildBase(int offset);
+    void buildEvents();
+    bool anyHeldBefore(int64_t boundary) const;
+    void heldBefore(std::vector<Input> const& list, int64_t boundary, bool held[2][4]) const;
+
+    // run helpers
+    void startReference(Backend& b);
+    void startAdvance(Backend& b, bool fromStart);
+    void startTest(Backend& b, int shift, bool compare);
+    bool restoreFor(Backend& b, bool fromStart);
+    void positionCursor(int64_t boundary);
+    void finishRun(Backend& b, Outcome o);
+    bool matchesRef(int64_t progress, TickSample const& s) const;
+    int64_t testEnd(int shift) const;
+
+    // event state machine
+    void scheduleEvent(Backend& b);
+    void onEventRun(Backend& b, Outcome o);
+    void nextProbe(Backend& b);
+    void finishEvent(EventStatus st);
+
+    Phase m_phase = Phase::Idle;
+    std::string m_error;
+    Macro m_macro;
+    ScanConfig m_cfg;
+    int m_maxTicks = 64;
+
+    std::vector<Input> m_base;     // macro inputs with the offset applied (sorted)
+    std::vector<Input> m_active;   // what is being fed to the game right now
+    size_t m_cursor = 0;
+    int64_t m_lastProgress = 0;    // inputs with frame < this have been sent
+
+    // reference
+    size_t m_offsetTry = 0;
+    int m_offset = 0;
+    std::vector<TickSample> m_ref; // indexed by progress
+    int64_t m_endProgress = 0;
+    bool m_endDetected = true;
+    int64_t m_lastInputFrame = 0;
+    std::string m_refFailInfo;
+
+    // save state
+    bool m_haveCp = false;
+    int64_t m_cpBoundary = 0;
+    int64_t m_cpProgress = 0;
+
+    // events
+    std::vector<Ev> m_events;
+    size_t m_ev = 0;
+    Step m_step = Step::Prepare;
+    bool m_exact = false;          // current event uses full replays
+    bool m_advanceFromStart = false;
+    bool m_validatedFromCp = false;
+    int m_dir = 1;                 // +1 right search, -1 left search
+    int m_cap = 0;                 // furthest shift to try in this direction (>= 0, magnitude)
+    int m_lastGood = 0;            // magnitude
+    int m_firstBad = -1;           // magnitude, -1 = none yet
+    int m_stepSize = 1;
+    int m_probe = 0;               // magnitude being tested
+    int m_right = 0, m_left = 0;   // results (magnitudes)
+
+    Run m_run;
+    ScanResult m_result;
+
+    uint64_t m_ticks = 0;
+    uint64_t m_restores = 0;
+    int m_consecutiveCpFailures = 0;
+};
+
+} // namespace fi
+
+#include "Macro.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+
+#include <matjson.hpp>
+
+namespace fi {
+
+namespace {
+
+// ------------------------------------------------------------------ small helpers
+std::string lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool endsWith(std::string const& s, std::string const& suf) {
+    return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+std::string trim(std::string const& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::vector<std::string> split(std::string const& s, char sep) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == sep) { out.push_back(cur); cur.clear(); }
+        else cur += c;
+    }
+    out.push_back(cur);
+    return out;
+}
+
+MacroLoadResult fail(std::string msg) {
+    MacroLoadResult r;
+    r.ok = false;
+    r.error = std::move(msg);
+    return r;
+}
+
+// Little-endian byte reader with bounds checks.
+struct Reader {
+    std::vector<uint8_t> const& d;
+    size_t pos = 0;
+    bool bad = false;
+
+    explicit Reader(std::vector<uint8_t> const& data, size_t start = 0) : d(data), pos(start) {}
+
+    bool has(size_t n) const { return !bad && pos + n <= d.size(); }
+    size_t left() const { return pos <= d.size() ? d.size() - pos : 0; }
+
+    template <class T> T le() {
+        T v{};
+        if (!has(sizeof(T))) { bad = true; return v; }
+        std::memcpy(&v, d.data() + pos, sizeof(T));  // all supported platforms are little endian
+        pos += sizeof(T);
+        return v;
+    }
+    template <class T> T be() {
+        T v{};
+        if (!has(sizeof(T))) { bad = true; return v; }
+        uint8_t tmp[sizeof(T)];
+        for (size_t i = 0; i < sizeof(T); i++) tmp[i] = d[pos + sizeof(T) - 1 - i];
+        std::memcpy(&v, tmp, sizeof(T));
+        pos += sizeof(T);
+        return v;
+    }
+    uint8_t u8() { return le<uint8_t>(); }
+    uint64_t varint() {
+        uint64_t result = 0;
+        for (int i = 0; i < 10; i++) {
+            if (!has(1)) { bad = true; return result; }
+            uint8_t b = d[pos++];
+            result |= static_cast<uint64_t>(b & 0x7F) << (7 * i);
+            if ((b & 0x80) == 0) return result;
+        }
+        bad = true;
+        return result;
+    }
+    std::string str(size_t n) {
+        if (!has(n)) { bad = true; return {}; }
+        std::string s(reinterpret_cast<char const*>(d.data() + pos), n);
+        pos += n;
+        return s;
+    }
+    std::string varstr() {
+        uint64_t n = varint();
+        if (n > 0xFFFF) { bad = true; return {}; }
+        return str(static_cast<size_t>(n));
+    }
+    void skip(size_t n) {
+        if (!has(n)) { bad = true; pos = d.size(); return; }
+        pos += n;
+    }
+};
+
+double numberOf(matjson::Value const& v, double def = 0) {
+    if (v.isNumber()) {
+        if (auto d = v.asDouble(); d.isOk()) return d.unwrap();
+        if (auto i = v.asInt(); i.isOk()) return static_cast<double>(i.unwrap());
+    }
+    if (v.isBool()) return v.asBool().unwrapOr(false) ? 1 : 0;
+    return def;
+}
+
+bool boolOf(matjson::Value const& v, bool def = false) {
+    if (v.isBool()) return v.asBool().unwrapOr(def);
+    if (v.isNumber()) return numberOf(v) != 0;
+    return def;
+}
+
+matjson::Value const* field(matjson::Value const& obj, std::initializer_list<char const*> keys) {
+    if (!obj.isObject()) return nullptr;
+    for (auto k : keys) {
+        if (obj.contains(k)) {
+            auto r = obj.get(k);
+            if (r.isOk()) return &r.unwrap();
+        }
+    }
+    return nullptr;
+}
+
+// ------------------------------------------------------------------ msgpack -> matjson (enough for GDR1)
+struct MsgPack {
+    Reader r;
+    int depth = 0;
+    explicit MsgPack(std::vector<uint8_t> const& d) : r(d) {}
+
+    matjson::Value readStr(size_t n) { return matjson::Value(r.str(n)); }
+
+    matjson::Value readArr(size_t n) {
+        auto arr = matjson::Value::array();
+        for (size_t i = 0; i < n && !r.bad; i++) arr.push(read());
+        return arr;
+    }
+    matjson::Value readMap(size_t n) {
+        auto obj = matjson::Value::object();
+        for (size_t i = 0; i < n && !r.bad; i++) {
+            matjson::Value k = read();
+            matjson::Value v = read();
+            std::string key;
+            if (k.isString()) key = k.asString().unwrapOr("");
+            else if (k.isNumber()) key = std::to_string(static_cast<long long>(numberOf(k)));
+            else continue;
+            obj.set(key, std::move(v));
+        }
+        return obj;
+    }
+
+    matjson::Value read() {
+        if (++depth > 64) { r.bad = true; --depth; return nullptr; }
+        matjson::Value out = nullptr;
+        uint8_t t = r.u8();
+        if (r.bad) { --depth; return nullptr; }
+        if (t <= 0x7f) out = matjson::Value(static_cast<std::intmax_t>(t));
+        else if (t >= 0xe0) out = matjson::Value(static_cast<std::intmax_t>(static_cast<int8_t>(t)));
+        else if ((t & 0xf0) == 0x80) out = readMap(t & 0x0f);
+        else if ((t & 0xf0) == 0x90) out = readArr(t & 0x0f);
+        else if ((t & 0xe0) == 0xa0) out = readStr(t & 0x1f);
+        else switch (t) {
+            case 0xc0: out = nullptr; break;
+            case 0xc2: out = false; break;
+            case 0xc3: out = true; break;
+            case 0xc4: r.skip(r.u8()); break;
+            case 0xc5: r.skip(r.be<uint16_t>()); break;
+            case 0xc6: r.skip(r.be<uint32_t>()); break;
+            case 0xc7: { auto n = r.u8(); r.skip(1 + n); } break;
+            case 0xc8: { auto n = r.be<uint16_t>(); r.skip(1 + n); } break;
+            case 0xc9: { auto n = r.be<uint32_t>(); r.skip(1 + n); } break;
+            case 0xca: out = matjson::Value(static_cast<double>(r.be<float>())); break;
+            case 0xcb: out = matjson::Value(r.be<double>()); break;
+            case 0xcc: out = matjson::Value(static_cast<std::intmax_t>(r.u8())); break;
+            case 0xcd: out = matjson::Value(static_cast<std::intmax_t>(r.be<uint16_t>())); break;
+            case 0xce: out = matjson::Value(static_cast<std::intmax_t>(r.be<uint32_t>())); break;
+            case 0xcf: out = matjson::Value(static_cast<std::uintmax_t>(r.be<uint64_t>())); break;
+            case 0xd0: out = matjson::Value(static_cast<std::intmax_t>(r.be<int8_t>())); break;
+            case 0xd1: out = matjson::Value(static_cast<std::intmax_t>(r.be<int16_t>())); break;
+            case 0xd2: out = matjson::Value(static_cast<std::intmax_t>(r.be<int32_t>())); break;
+            case 0xd3: out = matjson::Value(static_cast<std::intmax_t>(r.be<int64_t>())); break;
+            case 0xd4: r.skip(2); break;
+            case 0xd5: r.skip(3); break;
+            case 0xd6: r.skip(5); break;
+            case 0xd7: r.skip(9); break;
+            case 0xd8: r.skip(17); break;
+            case 0xd9: out = readStr(r.u8()); break;
+            case 0xda: out = readStr(r.be<uint16_t>()); break;
+            case 0xdb: out = readStr(r.be<uint32_t>()); break;
+            case 0xdc: out = readArr(r.be<uint16_t>()); break;
+            case 0xdd: out = readArr(r.be<uint32_t>()); break;
+            case 0xde: out = readMap(r.be<uint16_t>()); break;
+            case 0xdf: out = readMap(r.be<uint32_t>()); break;
+            default: r.bad = true; break;
+        }
+        --depth;
+        return out;
+    }
+};
+
+// ------------------------------------------------------------------ format parsers
+MacroLoadResult parseGdrJson(matjson::Value const& root, std::string fmt) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    m.format = std::move(fmt);
+    if (auto fr = field(root, {"framerate", "fps", "tps"})) m.tps = numberOf(*fr, 240);
+    else m.tps = 240;
+    if (auto bot = field(root, {"bot"})) {
+        if (auto n = field(*bot, {"name"}); n && n->isString()) m.bot = n->asString().unwrapOr("");
+    }
+    if (auto pl = field(root, {"platformer"})) m.platformer = boolOf(*pl);
+    auto inputs = field(root, {"inputs"});
+    if (!inputs || !inputs->isArray()) return fail("GDR file has no \"inputs\" list");
+    for (auto const& in : inputs->asArray().unwrap()) {
+        auto fr = field(in, {"frame"});
+        if (!fr || !fr->isNumber()) continue;
+        Input i;
+        i.frame = static_cast<int64_t>(numberOf(*fr));
+        if (auto b = field(in, {"btn", "button"})) i.button = static_cast<uint8_t>(std::clamp(numberOf(*b, 1), 1.0, 3.0));
+        if (auto p = field(in, {"2p", "player2", "p2"})) i.player2 = boolOf(*p);
+        if (auto d = field(in, {"down", "hold", "holding"})) i.down = boolOf(*d, true);
+        m.inputs.push_back(i);
+    }
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseMhrJson(matjson::Value const& root) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    m.format = "Mega Hack (.mhr.json)";
+    m.bot = "Mega Hack";
+    auto meta = field(root, {"meta"});
+    m.tps = meta ? numberOf(field(*meta, {"fps"}) ? *field(*meta, {"fps"}) : matjson::Value(240.0), 240) : 240;
+    auto events = field(root, {"events"});
+    if (!events || !events->isArray()) return fail("Mega Hack file has no \"events\" list");
+    for (auto const& ev : events->asArray().unwrap()) {
+        auto fr = field(ev, {"frame"});
+        auto dn = field(ev, {"down"});
+        if (!fr || !dn) continue;
+        Input i;
+        i.frame = static_cast<int64_t>(numberOf(*fr));
+        i.down = boolOf(*dn);
+        if (auto p = field(ev, {"p2"})) i.player2 = boolOf(*p);
+        if (auto b = field(ev, {"btn"})) i.button = static_cast<uint8_t>(std::clamp(numberOf(*b, 1), 1.0, 3.0));
+        m.inputs.push_back(i);
+    }
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseTasbot(matjson::Value const& root) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    m.format = "TASBot (.json)";
+    m.bot = "TASBot";
+    m.tps = numberOf(*field(root, {"fps"}), 240);
+    auto events = field(root, {"macro"});
+    if (!events || !events->isArray()) return fail("TASBot file has no \"macro\" list");
+    int prev[2] = {0, 0};
+    for (auto const& ev : events->asArray().unwrap()) {
+        auto fr = field(ev, {"frame"});
+        if (!fr) continue;
+        int64_t frame = static_cast<int64_t>(numberOf(*fr));
+        int clicks[2] = {0, 0};
+        if (auto p1 = field(ev, {"player_1"})) if (auto c = field(*p1, {"click"})) clicks[0] = static_cast<int>(numberOf(*c));
+        if (auto p2 = field(ev, {"player_2"})) if (auto c = field(*p2, {"click"})) clicks[1] = static_cast<int>(numberOf(*c));
+        for (int p = 0; p < 2; p++) {
+            // 0 = nothing, 1 = click, 2 = release. Two clicks in a row mean there was a release in between.
+            if (clicks[p] == 0) { prev[p] = 0; continue; }
+            if (clicks[p] == 1 && prev[p] == 1) m.inputs.push_back({frame, 1, p == 1, false});
+            m.inputs.push_back({frame, 1, p == 1, clicks[p] == 1});
+            prev[p] = clicks[p];
+        }
+    }
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseGdr2(std::vector<uint8_t> const& data) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    Reader r(data, 3);
+    uint64_t version = r.varint();
+    std::string inputTag = r.varstr();
+    std::string author = r.varstr();
+    std::string description = r.varstr();
+    float duration = r.be<float>();
+    (void)duration;
+    r.varint();                         // gameVersion
+    double framerate = r.be<double>();
+    r.varint();                         // seed
+    r.varint();                         // coins
+    r.varint();                         // ldm
+    bool platformer = r.varint() != 0;
+    m.bot = r.varstr();
+    r.varint();                         // bot version
+    r.varint();                         // level id
+    r.varstr();                         // level name
+    uint64_t extSize = r.varint();
+    r.skip(static_cast<size_t>(extSize));
+    uint64_t deaths = r.varint();
+    for (uint64_t i = 0; i < deaths && !r.bad; i++) r.varint();
+    r.varint();                         // total input count
+    uint64_t p1Inputs = r.varint();
+    if (r.bad) return fail("GDR2 header is damaged or cut off");
+
+    bool hasInputExt = !inputTag.empty();
+    uint64_t p = 0;
+    bool readingP1 = p1Inputs > 0;
+    while (r.left() > 0) {
+        uint64_t packed = r.varint();
+        if (r.bad) break;
+        Input in;
+        if (platformer) {
+            in.frame = static_cast<int64_t>((packed >> 3) + p);
+            in.button = static_cast<uint8_t>((packed >> 1) & 3);
+            if (in.button == 0) in.button = 1;
+            in.down = (packed & 1) != 0;
+        } else {
+            in.frame = static_cast<int64_t>((packed >> 1) + p);
+            in.button = 1;
+            in.down = (packed & 1) != 0;
+        }
+        in.player2 = !readingP1;
+        if (hasInputExt) {
+            uint64_t n = r.varint();
+            r.skip(static_cast<size_t>(n));
+        }
+        m.inputs.push_back(in);
+        p = static_cast<uint64_t>(in.frame);
+        if (readingP1 && p1Inputs > 0) {
+            if (--p1Inputs == 0) { readingP1 = false; p = 0; }
+        }
+    }
+    m.format = "GDR2 (v" + std::to_string(version) + ")";
+    m.tps = framerate > 0 ? framerate : 240;
+    m.platformer = platformer;
+    m.practiceDeaths = static_cast<size_t>(deaths);
+    (void)author; (void)description;
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseZbf(std::vector<uint8_t> const& data) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    Reader r(data);
+    float delta = r.le<float>();
+    float speed = r.le<float>();
+    if (r.bad || delta <= 0) return fail("zBot file is too short");
+    if (speed <= 0) speed = 1;
+    m.tps = std::round(1.0 / delta / speed);
+    m.format = "zBot (.zbf)";
+    m.bot = "zBot";
+    while (r.left() >= 6) {
+        int32_t frame = r.le<int32_t>();
+        uint8_t down = r.u8();
+        uint8_t p1 = r.u8();
+        m.inputs.push_back({frame, 1, p1 != 0x31, down == 0x31});
+    }
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseRe3(std::vector<uint8_t> const& data) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    Reader r(data);
+    float fps = r.le<float>();
+    uint32_t p1f = r.le<uint32_t>(), p2f = r.le<uint32_t>(), p1i = r.le<uint32_t>(), p2i = r.le<uint32_t>();
+    if (r.bad) return fail("ReplayEngine file is too short");
+    size_t need = static_cast<size_t>(p1f + p2f) * 32 + static_cast<size_t>(p1i + p2i) * 16;
+    if (r.left() < need) return fail("ReplayEngine file is cut off (or a different version)");
+    r.skip(static_cast<size_t>(p1f + p2f) * 32);  // physics snapshots, not needed
+    for (uint32_t s = 0; s < 2; s++) {
+        uint32_t n = s == 0 ? p1i : p2i;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t frame = r.le<uint32_t>();
+            uint8_t down = r.u8();
+            r.skip(3);
+            int32_t button = r.le<int32_t>();
+            r.u8();  // player1 flag (section already tells us)
+            r.skip(3);
+            m.inputs.push_back({frame, static_cast<uint8_t>(std::clamp(button, 1, 3)), s == 1, down != 0});
+        }
+    }
+    m.tps = fps > 0 ? fps : 240;
+    m.format = "ReplayEngine 3 (.re3)";
+    m.bot = "GDH";
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseSlc(std::vector<uint8_t> const& data) {
+    if (data.size() >= 4 && (std::memcmp(data.data(), "SILL", 4) == 0 || std::memcmp(data.data(), "SLC3", 4) == 0))
+        return fail("This is a newer Silicate file (slc2/slc3), which isn't supported yet. Export it as .gdr instead.");
+    MacroLoadResult res;
+    auto& m = res.macro;
+    Reader r(data);
+    double fps = r.le<double>();
+    uint32_t n = r.le<uint32_t>();
+    if (r.bad || r.left() < static_cast<size_t>(n) * 4) return fail("Silicate file is cut off");
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t a = r.le<uint32_t>();
+        uint8_t btn = static_cast<uint8_t>((a & 0b0110) >> 1);
+        m.inputs.push_back({static_cast<int64_t>(a >> 4), btn == 0 ? uint8_t(1) : btn, (a & 0b1000) != 0, (a & 1) != 0});
+    }
+    m.tps = fps > 0 ? fps : 240;
+    m.format = "Silicate (.slc)";
+    m.bot = "Silicate";
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parsePlainText(std::string const& text) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    std::istringstream ss(text);
+    std::string line;
+    if (!std::getline(ss, line)) return fail("Text macro is empty");
+    try { m.tps = std::stod(trim(line)); } catch (...) { return fail("First line of a .txt macro must be the TPS"); }
+    while (std::getline(ss, line)) {
+        std::istringstream ls(trim(line));
+        double frame; int down, button, p1;
+        if (!(ls >> frame >> down >> button >> p1)) continue;
+        m.inputs.push_back({static_cast<int64_t>(frame), static_cast<uint8_t>(std::clamp(button, 1, 3)), p1 == 0, down == 1});
+    }
+    m.format = "Plain text (.txt)";
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseXd(std::string const& text) {
+    MacroLoadResult res;
+    auto& m = res.macro;
+    m.tps = 240;
+    std::istringstream ss(text);
+    std::string line;
+    while (std::getline(ss, line)) {
+        line = trim(line);
+        if (line.empty()) continue;
+        auto parts = split(line, '|');
+        if (parts.size() == 1) {
+            try { m.tps = std::stod(parts[0]); } catch (...) {}
+            continue;
+        }
+        if (parts.size() < 4) continue;
+        try {
+            Input in;
+            in.frame = std::stoll(parts[0]);
+            in.down = std::stoi(parts[1]) == 1;
+            int b = std::stoi(parts[2]);
+            in.button = static_cast<uint8_t>(b == 2 || b == 3 ? b : 1);
+            in.player2 = std::stoi(parts[3]) != 1;
+            m.inputs.push_back(in);
+        } catch (...) {}
+    }
+    m.format = "xdBot old (.xd)";
+    m.bot = "xdBot";
+    res.ok = true;
+    return res;
+}
+
+MacroLoadResult parseJsonText(std::string const& text) {
+    auto parsed = matjson::parse(text);
+    if (parsed.isErr()) return fail("Couldn't read the JSON in this file");
+    auto root = parsed.unwrap();
+    if (root.contains("meta") && root.contains("events")) return parseMhrJson(root);
+    if (root.contains("macro") && root.contains("fps")) return parseTasbot(root);
+    if (root.contains("inputs")) return parseGdrJson(root, "GDR (json)");
+    return fail("This JSON file isn't a macro format I know (GDR, Mega Hack or TASBot)");
+}
+
+} // namespace
+
+std::vector<std::string> supportedMacroExtensions() {
+    return {"*.gdr", "*.gdr2", "*.json", "*.zbf", "*.re3", "*.slc", "*.txt", "*.xd"};
+}
+
+MacroLoadResult parseMacro(std::vector<uint8_t> const& data, std::string const& fileName) {
+    std::string name = lower(fileName);
+    MacroLoadResult res;
+    if (data.empty()) return fail("The file is empty");
+
+    size_t first = 0;
+    while (first < data.size() && std::isspace(data[first])) first++;
+    bool looksJson = first < data.size() && (data[first] == '{' || data[first] == '[');
+
+    if (data.size() >= 3 && std::memcmp(data.data(), "GDR", 3) == 0) res = parseGdr2(data);
+    else if (looksJson) res = parseJsonText(std::string(data.begin(), data.end()));
+    else if (endsWith(name, ".zbf")) res = parseZbf(data);
+    else if (endsWith(name, ".re3")) res = parseRe3(data);
+    else if (endsWith(name, ".slc")) res = parseSlc(data);
+    else if (endsWith(name, ".txt")) res = parsePlainText(std::string(data.begin(), data.end()));
+    else if (endsWith(name, ".xd")) res = parseXd(std::string(data.begin(), data.end()));
+    else if (endsWith(name, ".gdr") || (data[0] & 0xf0) == 0x80 || data[0] == 0xde || data[0] == 0xdf) {
+        MsgPack mp(data);
+        auto root = mp.read();
+        if (mp.r.bad || !root.isObject()) return fail("Couldn't read this .gdr file (not GDR msgpack/json/GDR2)");
+        res = parseGdrJson(root, "GDR (msgpack)");
+    }
+    else if (endsWith(name, ".mhr")) return fail("Binary Mega Hack (.mhr) isn't supported. Save it as .mhr.json or .gdr.");
+    else return fail("Unknown macro format. Supported: .gdr .gdr2 .json (GDR / Mega Hack / TASBot) .zbf .re3 .slc .txt .xd");
+
+    if (!res.ok) return res;
+    auto& in = res.macro.inputs;
+    in.erase(std::remove_if(in.begin(), in.end(), [](Input const& i) { return i.frame < 0; }), in.end());
+    std::stable_sort(in.begin(), in.end(), [](Input const& a, Input const& b) { return a.frame < b.frame; });
+    if (in.empty()) return fail("The macro has no inputs in it");
+    if (!(res.macro.tps > 0) || !std::isfinite(res.macro.tps)) res.macro.tps = 240;
+    for (auto& i : in) if (i.button == 2 || i.button == 3) res.macro.platformer = true;
+    res.macro.name = fileName;
+    return res;
+}
+
+MacroLoadResult loadMacroFile(std::filesystem::path const& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return fail("Couldn't open the file");
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return parseMacro(data, path.filename().string());
+}
+
+} // namespace fi
+
+#pragma once
+// Macro (replay) loading. Pure C++ + matjson, no Geode/GD headers, so it can be unit tested on a PC.
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace fi {
+
+struct Input {
+    int64_t frame = 0;   // physics tick the input happens on (bot's own numbering)
+    uint8_t button = 1;  // 1 = jump/click, 2 = left, 3 = right (platformer)
+    bool player2 = false;
+    bool down = true;    // press (true) or release (false)
+};
+
+struct Macro {
+    std::vector<Input> inputs;  // sorted by frame (stable)
+    double tps = 0;             // ticks per second stored in the file (0 = unknown)
+    std::string format;         // e.g. "GDR (msgpack)"
+    std::string bot;            // bot name if the file says
+    std::string name;           // file name without folders
+    bool platformer = false;
+    size_t practiceDeaths = 0;  // GDR2 "deaths" list (macros recorded with practice deaths may not replay cleanly)
+};
+
+struct MacroLoadResult {
+    bool ok = false;
+    std::string error;
+    Macro macro;
+};
+
+// Load from bytes; `fileName` is only used to pick a format from the extension when the bytes are ambiguous.
+MacroLoadResult parseMacro(std::vector<uint8_t> const& data, std::string const& fileName);
+MacroLoadResult loadMacroFile(std::filesystem::path const& path);
+
+// List of extensions the file picker should show.
+std::vector<std::string> supportedMacroExtensions();
+
+} // namespace fi
+
+// Frame Inspector - load a macro, let the bot measure every click's frame window, then play with the windows shown.
+#include <Geode/Geode.hpp>
+#include <Geode/binding/LevelSettingsObject.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GameStatsManager.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/ui/BasedButtonSprite.hpp>
+
+#include "Overlay.hpp"
+#include "Popup.hpp"
+#include "Scan.hpp"
+
+using namespace geode::prelude;
+using fi::FIOverlay;
+using fi::ScanController;
+
+namespace {
+bool isScanLayer(GJBaseGameLayer* layer) {
+    auto& sc = ScanController::get();
+    return sc.scanning() && static_cast<GJBaseGameLayer*>(sc.layer()) == layer;
+}
+} // namespace
+
+class $modify(FIBaseLayer, GJBaseGameLayer) {
+    // While scanning, the bot drives the game tick by tick instead of the normal frame update.
+    void update(float dt) {
+        auto pl = PlayLayer::get();
+        if (pl && isScanLayer(this) && !pl->m_isPaused) {
+            ScanController::get().runFrame(pl, [this](float tickDt) { this->GJBaseGameLayer::update(tickDt); });
+            return;
+        }
+        GJBaseGameLayer::update(dt);
+    }
+
+    // Physics bypass while scanning: exactly one tick per update at the macro's TPS.
+    double getModifiedDelta(float dt) {
+        double ret = GJBaseGameLayer::getModifiedDelta(dt);
+        auto& sc = ScanController::get();
+        if (sc.inTick() && isScanLayer(this)) return 1.0 / sc.tps();
+        return ret;
+    }
+
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        auto& sc = ScanController::get();
+        if (sc.inTick() && isScanLayer(this))
+            sc.onProcessCommands(this, static_cast<int64_t>(m_gameState.m_currentProgress));
+    }
+
+    // Your own clicks are ignored while the bot is scanning.
+    void handleButton(bool down, int button, bool isPlayer1) {
+        auto& sc = ScanController::get();
+        if (isScanLayer(this) && !sc.injecting()) return;
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+};
+
+class $modify(FIPlayLayer, PlayLayer) {
+    void setupHasCompleted() {
+        PlayLayer::setupHasCompleted();
+        ScanController::get().loadResultsFor(this);
+        FIOverlay::ensure(this);
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        if (isScanLayer(this)) {
+            if (object == m_anticheatSpike) return PlayLayer::destroyPlayer(player, object);
+            ScanController::get().markDead();
+            return;
+        }
+        PlayLayer::destroyPlayer(player, object);
+    }
+
+    void levelComplete() {
+        auto& sc = ScanController::get();
+        if (isScanLayer(this)) {
+            sc.markComplete();
+            return;
+        }
+        // never let a completion through while the level is still in a state the bot left it in
+        if (sc.tainted(this)) {
+            log::warn("Frame Inspector: blocked a level complete from a bot-made state");
+            return;
+        }
+        PlayLayer::levelComplete();
+    }
+
+    // the bot reaching the end: count it, but don't play the end animation
+    void playEndAnimationToPos(CCPoint pos) {
+        if (isScanLayer(this)) {
+            ScanController::get().markComplete();
+            return;
+        }
+        PlayLayer::playEndAnimationToPos(pos);
+    }
+
+    void playPlatformerEndAnimationToPos(CCPoint pos, bool instant) {
+        if (isScanLayer(this)) {
+            ScanController::get().markComplete();
+            return;
+        }
+        PlayLayer::playPlatformerEndAnimationToPos(pos, instant);
+    }
+
+    // platformer checkpoints the bot touches would otherwise become respawn points
+    void checkpointActivated(CheckpointGameObject* object) {
+        if (isScanLayer(this)) return;
+        PlayLayer::checkpointActivated(object);
+    }
+
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        ScanController::get().onLevelReset(this);
+        if (!isScanLayer(this))
+            if (auto ov = FIOverlay::find(this)) ov->onReset();
+    }
+
+    void togglePracticeMode(bool practice) {
+        auto& sc = ScanController::get();
+        if (isScanLayer(this) && !sc.selfResetting()) {
+            // switching practice mid-scan would break the bot's runs
+            PlayLayer::togglePracticeMode(practice);
+            geode::queueInMainThread([] { ScanController::get().stop(false); });
+            return;
+        }
+        PlayLayer::togglePracticeMode(practice);
+    }
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        if (!isScanLayer(this))
+            if (auto ov = FIOverlay::find(this)) ov->onPlayerProgress();
+    }
+
+    // skipping the visual culling while the bot fast-forwards (it doesn't affect physics) makes scans much faster
+    void updateVisibility(float dt) {
+        if (ScanController::get().inTick() && isScanLayer(this) && ScanController::get().fastScan()) return;
+        PlayLayer::updateVisibility(dt);
+    }
+
+    void onQuit() {
+        ScanController::get().forget(this);
+        PlayLayer::onQuit();
+    }
+
+    void onExit() {
+        ScanController::get().forget(this);
+        PlayLayer::onExit();
+    }
+};
+
+// Your clicks, caught where the player itself gets them (works no matter which input path or mod sent them).
+static void onYourInput(PlayerObject* player, bool down, PlayerButton button) {
+    auto& sc = ScanController::get();
+    if (sc.scanning()) return;
+    auto pl = PlayLayer::get();
+    if (!pl || !player || player->m_isDead) return;  // the game releases buttons itself when you die
+    bool isP2 = player == pl->m_player2;
+    if (!isP2 && player != pl->m_player1) return;  // e.g. a trajectory preview's fake player
+    bool twoPlayer = pl->m_levelSettings && pl->m_levelSettings->m_twoPlayerMode;
+    if (isP2 && !twoPlayer) return;  // dual: one click goes to both players, count it once
+    if (auto ov = FIOverlay::find(pl)) ov->onPlayerInput(player, down, static_cast<int>(button), isP2);
+}
+
+class $modify(FIPlayer, PlayerObject) {
+    bool pushButton(PlayerButton button) {
+        bool ret = PlayerObject::pushButton(button);
+        onYourInput(this, true, button);
+        return ret;
+    }
+    bool releaseButton(PlayerButton button) {
+        bool ret = PlayerObject::releaseButton(button);
+        onYourInput(this, false, button);
+        return ret;
+    }
+};
+
+class $modify(FIStats, GameStatsManager) {
+    // don't count the bot's thousands of attempts and jumps in your stats
+    void incrementStat(char const* key, int amount) {
+        if (ScanController::get().scanning()) return;
+        GameStatsManager::incrementStat(key, amount);
+    }
+    void incrementChallenge(GJChallengeType type, int amount) {
+        if (ScanController::get().scanning()) return;
+        GameStatsManager::incrementChallenge(type, amount);
+    }
+};
+
+class $modify(FIPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        auto text = CCLabelBMFont::create("FI", "bigFont.fnt");
+        auto spr = CircleButtonSprite::create(text, CircleBaseColor::Cyan, CircleBaseSize::Small);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(FIPauseLayer::onFrameInspector));
+        btn->setID("frame-inspector-button"_spr);
+        if (auto menu = this->getChildByID("left-button-menu")) {
+            menu->addChild(btn);
+            menu->updateLayout();
+        } else {
+            auto m = CCMenu::create();
+            m->addChild(btn);
+            auto win = CCDirector::get()->getWinSize();
+            m->setPosition({36.f, win.height - 36.f});
+            this->addChild(m, 10);
+        }
+    }
+
+    void onFrameInspector(CCObject*) {
+        if (auto popup = fi::FIPopup::create(this)) popup->show();
+    }
+};
+
+$on_mod(Loaded) {
+    listenForKeybindSettingPresses("toggle-overlay", [](Keybind const&, bool down, bool repeat, double) {
+        if (down && !repeat) FIOverlay::toggleHidden();
+        return false;
+    });
+    // changing a display setting in the mod menu updates the level right away
+    listenForAllSettingChanges([](std::string_view key, std::shared_ptr<SettingV3>) {
+        if (auto pl = PlayLayer::get())
+            if (auto ov = FIOverlay::find(pl)) ov->rebuild();
+    });
+}
